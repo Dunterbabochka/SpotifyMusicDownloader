@@ -1,0 +1,400 @@
+/**
+ * Spotify Music Downloader — Frontend Logic
+ * ==========================================
+ * Fetch API для анализа плейлиста + WebSocket для скачивания с прогрессом.
+ */
+
+// ─── Глобальное состояние ──────────────────────────────────────────────────
+let allTracks = [];          // Все треки из плейлиста
+let downloadedFiles = {};    // { track_id: filename } — скачанные файлы
+let isDownloading = false;   // Флаг процесса скачивания
+let ws = null;               // WebSocket-соединение
+
+// ─── DOM-элементы ──────────────────────────────────────────────────────────
+const $url = document.getElementById('playlist-url');
+const $btnAnalyze = document.getElementById('btn-analyze');
+const $spinner = document.getElementById('input-spinner');
+const $welcome = document.getElementById('welcome-screen');
+const $playlistInfo = document.getElementById('playlist-info');
+const $tracksContainer = document.getElementById('tracks-container');
+const $tracksList = document.getElementById('tracks-list');
+const $errorContainer = document.getElementById('error-container');
+const $errorText = document.getElementById('error-text');
+const $bottomBar = document.getElementById('bottom-bar');
+const $btnDownload = document.getElementById('btn-download');
+const $btnDownloadText = document.getElementById('btn-download-text');
+const $btnZip = document.getElementById('btn-zip');
+const $progressText = document.getElementById('progress-text');
+const $globalProgressBar = document.getElementById('global-progress-bar');
+const $selectedCount = document.getElementById('selected-count');
+
+// ─── Анализ плейлиста ──────────────────────────────────────────────────────
+
+async function analyzePlaylist() {
+    const url = $url.value.trim();
+    if (!url) {
+        showToast('Введите ссылку на плейлист Spotify', 'warning');
+        $url.focus();
+        return;
+    }
+
+    // Сброс UI
+    hideError();
+    setLoading(true);
+
+    try {
+        const response = await fetch('/api/fetch_playlist', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url }),
+        });
+
+        if (!response.ok) {
+            const err = await response.json();
+            throw new Error(err.detail || 'Не удалось получить плейлист');
+        }
+
+        const data = await response.json();
+        allTracks = data.tracks;
+        downloadedFiles = {};
+
+        // Отображаем информацию о плейлисте
+        renderPlaylistInfo(data);
+        renderTracks(data.tracks);
+
+        $welcome.classList.add('hidden');
+        $playlistInfo.classList.remove('hidden');
+        $tracksContainer.classList.remove('hidden');
+        $bottomBar.classList.remove('hidden');
+
+        updateSelectedCount();
+        showToast(`Найдено ${data.total_tracks} треков`, 'success');
+
+    } catch (error) {
+        showError(error.message);
+        showToast('Ошибка при анализе плейлиста', 'error');
+    } finally {
+        setLoading(false);
+    }
+}
+
+// ─── Рендер информации о плейлисте ─────────────────────────────────────────
+
+function renderPlaylistInfo(data) {
+    document.getElementById('playlist-name').textContent = data.playlist_name;
+    document.getElementById('playlist-owner').textContent = data.playlist_owner;
+    document.getElementById('playlist-count').textContent = `${data.total_tracks} треков`;
+
+    const cover = document.getElementById('playlist-cover');
+    if (data.playlist_image) {
+        cover.src = data.playlist_image;
+        cover.classList.remove('hidden');
+    } else {
+        cover.classList.add('hidden');
+    }
+}
+
+// ─── Рендер списка треков ──────────────────────────────────────────────────
+
+function renderTracks(tracks) {
+    $tracksList.innerHTML = '';
+
+    tracks.forEach((track, index) => {
+        const row = document.createElement('div');
+        row.id = `track-${track.id}`;
+        row.className = 'track-row flex items-center gap-4 px-5 py-3';
+        row.style.animationDelay = `${index * 30}ms`;
+        row.classList.add('animate-fade-in');
+
+        // Форматирование длительности
+        const mins = Math.floor(track.duration_ms / 60000);
+        const secs = Math.floor((track.duration_ms % 60000) / 1000);
+        const duration = `${mins}:${secs.toString().padStart(2, '0')}`;
+
+        row.innerHTML = `
+            <!-- Чекбокс -->
+            <input type="checkbox" class="custom-checkbox track-checkbox" data-track-id="${track.id}" checked onchange="updateSelectedCount()">
+
+            <!-- Номер -->
+            <span class="text-xs text-white/30 w-6 text-right flex-shrink-0">${index + 1}</span>
+
+            <!-- Обложка -->
+            <img src="${track.cover_url || ''}" alt=""
+                 class="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-white/5"
+                 onerror="this.style.display='none'">
+
+            <!-- Инфо о треке -->
+            <div class="flex-1 min-w-0">
+                <p class="text-sm font-medium text-white truncate">${escapeHtml(track.title)}</p>
+                <p class="text-xs text-spotify-light truncate">${escapeHtml(track.artist)} · ${escapeHtml(track.album)}</p>
+            </div>
+
+            <!-- Длительность -->
+            <span class="text-xs text-white/30 flex-shrink-0 w-10 text-right">${duration}</span>
+
+            <!-- Статус -->
+            <div id="status-${track.id}" class="flex-shrink-0 w-28 flex items-center justify-end">
+                <!-- Здесь будет статус скачивания -->
+            </div>
+
+            <!-- Кнопка скачивания (после завершения) -->
+            <div id="download-btn-${track.id}" class="flex-shrink-0 w-8"></div>
+        `;
+
+        // Прогресс-бар под строкой
+        const progressRow = document.createElement('div');
+        progressRow.id = `progress-row-${track.id}`;
+        progressRow.className = 'hidden px-5 pb-2';
+        progressRow.innerHTML = `
+            <div class="progress-bar-bg ml-[102px]">
+                <div id="progress-bar-${track.id}" class="progress-bar-fill" style="width: 0%"></div>
+            </div>
+        `;
+
+        $tracksList.appendChild(row);
+        $tracksList.appendChild(progressRow);
+    });
+}
+
+// ─── Скачивание выбранных треков ───────────────────────────────────────────
+
+function startDownload() {
+    if (isDownloading) return;
+
+    const selectedTracks = getSelectedTracks();
+    if (selectedTracks.length === 0) {
+        showToast('Выберите хотя бы один трек', 'warning');
+        return;
+    }
+
+    isDownloading = true;
+    $btnDownload.disabled = true;
+    $btnDownloadText.textContent = 'Скачивание...';
+    $btnZip.classList.add('hidden');
+    $globalProgressBar.style.width = '0%';
+    $progressText.textContent = `0 / ${selectedTracks.length}`;
+
+    let completed = 0;
+    const totalTracks = selectedTracks.length;
+
+    // WebSocket подключение
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    ws = new WebSocket(`${protocol}//${window.location.host}/ws/download`);
+
+    ws.onopen = () => {
+        // Отправляем список треков
+        ws.send(JSON.stringify({ tracks: selectedTracks }));
+    };
+
+    ws.onmessage = (event) => {
+        const msg = JSON.parse(event.data);
+
+        // Финальное сообщение — все скачано
+        if (msg.status === 'all_done') {
+            onAllDone(totalTracks);
+            return;
+        }
+
+        // Глобальная ошибка
+        if (msg.error && !msg.track_id) {
+            showToast(`Ошибка: ${msg.error}`, 'error');
+            onAllDone(totalTracks);
+            return;
+        }
+
+        // Обновление статуса конкретного трека
+        const trackId = msg.track_id;
+        if (!trackId) return;
+
+        updateTrackStatus(trackId, msg.status, msg.progress, msg.error, msg.filename);
+
+        // Обновляем глобальный прогресс
+        if (msg.status === 'done' || msg.status === 'error') {
+            completed++;
+            const pct = Math.round((completed / totalTracks) * 100);
+            $globalProgressBar.style.width = `${pct}%`;
+            $progressText.textContent = `${completed} / ${totalTracks}`;
+
+            if (msg.status === 'done' && msg.filename) {
+                downloadedFiles[trackId] = msg.filename;
+            }
+        }
+    };
+
+    ws.onerror = () => {
+        showToast('Ошибка WebSocket-соединения', 'error');
+        onAllDone(totalTracks);
+    };
+
+    ws.onclose = () => {
+        if (isDownloading) {
+            onAllDone(totalTracks);
+        }
+    };
+}
+
+function onAllDone(totalTracks) {
+    isDownloading = false;
+    $btnDownload.disabled = false;
+    $btnDownloadText.textContent = 'Скачать выбранные';
+
+    // Показать кнопку ZIP, если есть скачанные файлы
+    if (Object.keys(downloadedFiles).length > 0) {
+        $btnZip.classList.remove('hidden');
+    }
+
+    showToast('Скачивание завершено!', 'success');
+}
+
+// ─── Обновление UI статуса трека ───────────────────────────────────────────
+
+function updateTrackStatus(trackId, status, progress, error, filename) {
+    const $status = document.getElementById(`status-${trackId}`);
+    const $progressRow = document.getElementById(`progress-row-${trackId}`);
+    const $progressBar = document.getElementById(`progress-bar-${trackId}`);
+    const $downloadBtn = document.getElementById(`download-btn-${trackId}`);
+
+    if (!$status) return;
+
+    switch (status) {
+        case 'searching':
+            $status.innerHTML = `<span class="status-badge bg-blue-500/20 text-blue-300">🔍 Поиск...</span>`;
+            $progressRow.classList.remove('hidden');
+            $progressBar.style.width = '0%';
+            $progressBar.classList.remove('error');
+            break;
+
+        case 'downloading':
+            const pct = Math.round(progress || 0);
+            $status.innerHTML = `<span class="status-badge bg-yellow-500/15 text-yellow-300">⬇ ${pct}%</span>`;
+            $progressBar.style.width = `${pct}%`;
+            break;
+
+        case 'tagging':
+            $status.innerHTML = `<span class="status-badge bg-purple-500/20 text-purple-300">🏷 Теги...</span>`;
+            $progressBar.style.width = '100%';
+            break;
+
+        case 'done':
+            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ Готово</span>`;
+            $progressBar.style.width = '100%';
+            if (filename) {
+                $downloadBtn.innerHTML = `
+                    <a href="/api/download_file/${encodeURIComponent(filename)}" download
+                       class="text-spotify-light hover:text-white transition" title="Скачать файл">
+                        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round"
+                                  d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/>
+                        </svg>
+                    </a>
+                `;
+            }
+            break;
+
+        case 'error':
+            $status.innerHTML = `<span class="status-badge bg-red-500/20 text-red-300" title="${escapeHtml(error || '')}">✗ Ошибка</span>`;
+            $progressBar.style.width = '100%';
+            $progressBar.classList.add('error');
+            break;
+    }
+}
+
+// ─── Управление чекбоксами ─────────────────────────────────────────────────
+
+function toggleAll(checked) {
+    document.querySelectorAll('.track-checkbox').forEach(cb => {
+        cb.checked = checked;
+    });
+    updateSelectedCount();
+}
+
+function updateSelectedCount() {
+    const total = document.querySelectorAll('.track-checkbox').length;
+    const selected = document.querySelectorAll('.track-checkbox:checked').length;
+    $selectedCount.textContent = `${selected} из ${total} выбрано`;
+}
+
+function getSelectedTracks() {
+    const selectedIds = new Set();
+    document.querySelectorAll('.track-checkbox:checked').forEach(cb => {
+        selectedIds.add(cb.dataset.trackId);
+    });
+    return allTracks.filter(t => selectedIds.has(t.id));
+}
+
+// ─── Скачивание ZIP-архива ─────────────────────────────────────────────────
+
+function downloadZip() {
+    window.location.href = '/api/download_all';
+}
+
+// ─── Утилиты UI ────────────────────────────────────────────────────────────
+
+function setLoading(loading) {
+    $btnAnalyze.disabled = loading;
+    $spinner.classList.toggle('hidden', !loading);
+    if (loading) {
+        $btnAnalyze.querySelector('svg').classList.add('animate-spin');
+    } else {
+        $btnAnalyze.querySelector('svg').classList.remove('animate-spin');
+    }
+}
+
+function showError(message) {
+    $errorText.textContent = message;
+    $errorContainer.classList.remove('hidden');
+    $playlistInfo.classList.add('hidden');
+    $tracksContainer.classList.add('hidden');
+    $bottomBar.classList.add('hidden');
+}
+
+function hideError() {
+    $errorContainer.classList.add('hidden');
+}
+
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+}
+
+// ─── Тост-уведомления ──────────────────────────────────────────────────────
+
+function showToast(message, type = 'info') {
+    const container = document.getElementById('toast-container');
+
+    const colors = {
+        success: 'bg-green-500/20 border-green-500/30 text-green-300',
+        error: 'bg-red-500/20 border-red-500/30 text-red-300',
+        warning: 'bg-yellow-500/20 border-yellow-500/30 text-yellow-300',
+        info: 'bg-blue-500/20 border-blue-500/30 text-blue-300',
+    };
+
+    const icons = {
+        success: '✓',
+        error: '✗',
+        warning: '⚠',
+        info: 'ℹ',
+    };
+
+    const toast = document.createElement('div');
+    toast.className = `toast glass px-4 py-3 rounded-xl text-sm flex items-center gap-2 ${colors[type] || colors.info} border`;
+    toast.innerHTML = `<span>${icons[type] || 'ℹ'}</span> ${escapeHtml(message)}`;
+
+    container.appendChild(toast);
+
+    // Удаляем через 3 секунды
+    setTimeout(() => {
+        if (toast.parentNode) {
+            toast.parentNode.removeChild(toast);
+        }
+    }, 3000);
+}
+
+// ─── Обработка Enter в поле ввода ──────────────────────────────────────────
+
+$url.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+        analyzePlaylist();
+    }
+});
