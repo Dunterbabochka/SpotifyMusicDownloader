@@ -2,23 +2,20 @@
 Spotify Music Downloader — Backend (FastAPI)
 =============================================
 REST API + WebSocket для скачивания плейлистов Spotify через YouTube (yt-dlp).
+Метаданные плейлиста получаются через spotifyscraper (без API-ключей).
 """
 
 import asyncio
 import io
-import json
 import os
 import re
 import zipfile
-import tempfile
 import traceback
 from pathlib import Path
 from typing import List, Dict, Any
+from urllib.request import urlopen
 
-import requests
-import spotipy
-from spotipy.oauth2 import SpotifyClientCredentials
-from dotenv import load_dotenv
+from spotify_scraper import SpotifyClient
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -28,15 +25,6 @@ import yt_dlp
 from mutagen.mp3 import MP3
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, ID3NoHeaderError
 
-# ─── Загрузка переменных окружения ───────────────────────────────────────────
-load_dotenv()
-
-SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID")
-SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET")
-
-if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
-    print("⚠️  ВНИМАНИЕ: SPOTIFY_CLIENT_ID и SPOTIFY_CLIENT_SECRET не заданы в .env!")
-    print("   Скопируйте .env.example в .env и вставьте свои ключи.")
 
 # ─── Инициализация FastAPI ───────────────────────────────────────────────────
 app = FastAPI(title="Spotify Music Downloader", version="1.0.0")
@@ -67,103 +55,119 @@ class TrackInfo(BaseModel):
     duration_ms: int
 
 
-# ─── Утилиты для работы со Spotify ──────────────────────────────────────────
+# ─── Утилиты для работы со Spotify (через spotifyscraper) ───────────────────
 
-def get_spotify_client() -> spotipy.Spotify:
-    """Создаёт клиент Spotify API с авторизацией client_credentials."""
-    if not SPOTIFY_CLIENT_ID or not SPOTIFY_CLIENT_SECRET:
-        raise HTTPException(
-            status_code=500,
-            detail="Ключи Spotify API не настроены. Проверьте файл .env"
-        )
-    auth_manager = SpotifyClientCredentials(
-        client_id=SPOTIFY_CLIENT_ID,
-        client_secret=SPOTIFY_CLIENT_SECRET,
-    )
-    return spotipy.Spotify(auth_manager=auth_manager)
-
-
-def extract_playlist_id(url: str) -> str:
-    """Извлекает ID плейлиста из URL Spotify."""
-    # Поддержка разных форматов URL:
-    # https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M
-    # https://open.spotify.com/playlist/37i9dQZF1DXcBWIGoYBM5M?si=...
-    # spotify:playlist:37i9dQZF1DXcBWIGoYBM5M
-    patterns = [
-        r"spotify\.com/playlist/([a-zA-Z0-9]+)",
-        r"spotify:playlist:([a-zA-Z0-9]+)",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, url)
-        if match:
-            return match.group(1)
-    raise HTTPException(
-        status_code=400,
-        detail="Невалидный URL плейлиста Spotify. Пример: https://open.spotify.com/playlist/..."
-    )
-
-
-def fetch_playlist_tracks(playlist_id: str) -> tuple[str, str, str, List[Dict[str, Any]]]:
-    """Получает все треки из плейлиста Spotify (с пагинацией)."""
-    sp = get_spotify_client()
-
+def fetch_playlist_tracks(playlist_url: str) -> tuple[str, str, str, List[Dict[str, Any]]]:
+    """
+    Получает все треки из плейлиста Spotify через spotifyscraper.
+    Возвращает (playlist_name, playlist_image, playlist_owner, tracks).
+    """
+    client = SpotifyClient()
     try:
-        # Получаем информацию о плейлисте
-        playlist = sp.playlist(playlist_id)
-    except spotipy.exceptions.SpotifyException as e:
-        if e.http_status == 404:
-            raise HTTPException(status_code=404, detail="Плейлист не найден.")
-        raise HTTPException(status_code=400, detail=f"Ошибка Spotify API: {e.msg}")
+        playlist_data = client.get_playlist_info(playlist_url)
+    except Exception as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Не удалось получить данные плейлиста Spotify: {e}",
+        )
+    finally:
+        client.close()
 
-    playlist_name = playlist.get("name", "Неизвестный плейлист")
+    if not playlist_data:
+        raise HTTPException(status_code=404, detail="Плейлист не найден.")
+
+    # Название плейлиста
+    playlist_name = playlist_data.get("name", "Неизвестный плейлист")
+
+    # Обложка плейлиста
     playlist_image = ""
-    if playlist.get("images"):
-        playlist_image = playlist["images"][0]["url"]
-    playlist_owner = playlist.get("owner", {}).get("display_name", "Неизвестный")
+    images = playlist_data.get("images", [])
+    if images:
+        # images — список словарей с ключом 'url'
+        playlist_image = images[0].get("url", "") if isinstance(images[0], dict) else str(images[0])
 
+    # Владелец
+    owner_data = playlist_data.get("owner", {})
+    if isinstance(owner_data, dict):
+        playlist_owner = owner_data.get("display_name") or owner_data.get("id", "Неизвестный")
+    else:
+        playlist_owner = str(owner_data) if owner_data else "Неизвестный"
+
+    # Парсим треки
+    tracks_raw = playlist_data.get("tracks", [])
     tracks = []
-    results = playlist["tracks"]
 
-    while True:
-        for item in results["items"]:
-            track = item.get("track")
-            if not track or not track.get("id"):
-                continue  # Пропускаем локальные файлы и подкасты
+    for i, track in enumerate(tracks_raw):
+        if not track:
+            continue
 
-            # Берём наилучшую обложку альбома
-            cover_url = ""
-            album_images = track.get("album", {}).get("images", [])
-            if album_images:
-                cover_url = album_images[0]["url"]
+        # Название
+        title = track.get("name", "Unknown")
 
-            # Собираем имена всех артистов
-            artists = ", ".join(
-                artist["name"] for artist in track.get("artists", [])
-            )
-
-            tracks.append({
-                "id": track["id"],
-                "title": track["name"],
-                "artist": artists,
-                "album": track.get("album", {}).get("name", ""),
-                "cover_url": cover_url,
-                "duration_ms": track.get("duration_ms", 0),
-            })
-
-        # Пагинация — если есть ещё страницы
-        if results["next"]:
-            results = sp.next(results)
+        # Артисты
+        artists_data = track.get("artists", [])
+        if artists_data and isinstance(artists_data, list):
+            artist_names = []
+            for a in artists_data:
+                if isinstance(a, dict):
+                    artist_names.append(a.get("name", "Unknown"))
+                else:
+                    artist_names.append(str(a))
+            artist = ", ".join(artist_names)
         else:
-            break
+            artist = "Unknown"
+
+        # Альбом
+        album_data = track.get("album", {})
+        if isinstance(album_data, dict):
+            album = album_data.get("name", "")
+        else:
+            album = str(album_data) if album_data else ""
+
+        # Обложка трека (из альбома)
+        cover_url = ""
+        if isinstance(album_data, dict):
+            album_images = album_data.get("images", [])
+            if album_images:
+                first_img = album_images[0]
+                cover_url = first_img.get("url", "") if isinstance(first_img, dict) else str(first_img)
+
+        # ID трека
+        track_id = track.get("id") or track.get("uri") or f"track_{i}"
+
+        # Длительность
+        duration_ms = track.get("duration_ms", 0)
+
+        tracks.append({
+            "id": track_id,
+            "title": title,
+            "artist": artist,
+            "album": album,
+            "cover_url": cover_url,
+            "duration_ms": duration_ms,
+        })
 
     return playlist_name, playlist_image, playlist_owner, tracks
 
 
 # ─── Утилиты для скачивания ─────────────────────────────────────────────────
 
+# Путь к файлу с куками YouTube (Netscape-формат)
+COOKIES_FILE = Path("cookies.txt")
+
+
 def sanitize_filename(name: str) -> str:
     """Убирает запрещённые символы из имени файла."""
     return re.sub(r'[<>:"/\\|?*]', '_', name).strip()
+
+
+def sanitize_search_query(text: str) -> str:
+    """Очищает строку от спецсимволов для поиска на YouTube."""
+    # Убираем скобки, кавычки, запятые, дефисы и прочие символы
+    text = re.sub(r'[()\[\]{}<>"\',;:!@#$%^&*+=|~`/\\]', ' ', text)
+    # Схлопываем множественные пробелы
+    text = re.sub(r'\s+', ' ', text).strip()
+    return text
 
 
 async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int):
@@ -199,7 +203,16 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         # 1. Поиск на YouTube
         await send_status("searching")
 
-        search_query = f"{title} - {artist} audio"
+        # Очищаем название и артиста от спецсимволов для поиска
+        clean_title = sanitize_search_query(title)
+        clean_artist = sanitize_search_query(artist)
+
+        # Основной запрос и запасные варианты
+        search_queries = [
+            f"{clean_title} {clean_artist}",   # полный запрос
+            f"{clean_title} {clean_artist} audio",  # с подсказкой "audio"
+            clean_title,                        # только название
+        ]
 
         # progress_hook для отслеживания скачивания
         last_progress = {"value": 0}
@@ -227,12 +240,54 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             "noplaylist": True,
         }
 
+        # Если есть cookies.txt — подключаем
+        if COOKIES_FILE.exists():
+            ydl_opts["cookiefile"] = str(COOKIES_FILE)
+            print(f"🍪 Используем куки из {COOKIES_FILE}")
+        else:
+            print("⚠️  Файл cookies.txt не найден, пробуем скачать анонимно")
+
         # Скачивание выполняем в отдельном потоке, чтобы не блокировать event loop
         loop = asyncio.get_event_loop()
 
         def do_download():
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.download([f"ytsearch:{search_query}"])
+            """Пробует скачать трек, перебирая поисковые запросы."""
+            last_err = None
+
+            for query in search_queries:
+                try:
+                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                        print(f"🔍 Поиск: ytsearch1:{query}")
+                        info = ydl.extract_info(f"ytsearch1:{query}", download=True)
+
+                        # Проверяем, что yt-dlp нашёл хотя бы один результат
+                        if not info:
+                            raise RuntimeError("yt-dlp вернул пустой результат")
+
+                        # ytsearch возвращает entries, обычный URL — нет
+                        entries = info.get("entries", [info])
+                        if not entries or not entries[0]:
+                            raise RuntimeError(f"Нет результатов для запроса: {query}")
+
+                    # Проверяем, создался ли итоговый mp3 файл
+                    if output_path.exists():
+                        print(f"✅ Скачан: {output_path.name}")
+                        return  # Успешно!
+                    else:
+                        raise FileNotFoundError(
+                            f"Файл {output_path.name} не создан. Убедитесь, что FFmpeg установлен."
+                        )
+
+                except Exception as e:
+                    print(f"⚠️  Запрос '{query}' не сработал: {e}")
+                    last_err = e
+                    continue
+
+            # Все запросы провалились
+            raise RuntimeError(
+                f"Не удалось скачать трек '{title} - {artist}' ни по одному запросу. "
+                f"Последняя ошибка: {last_err}"
+            )
 
         await send_status("downloading", 0)
 
@@ -266,15 +321,14 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         # 3. Вшиваем обложку из Spotify
         if cover_url:
             try:
-                cover_response = requests.get(cover_url, timeout=15)
-                if cover_response.status_code == 200:
-                    audio.tags.add(APIC(
-                        encoding=3,
-                        mime="image/jpeg",
-                        type=3,  # Обложка (передняя)
-                        desc="Cover",
-                        data=cover_response.content,
-                    ))
+                cover_data = urlopen(cover_url, timeout=15).read()
+                audio.tags.add(APIC(
+                    encoding=3,
+                    mime="image/jpeg",
+                    type=3,  # Обложка (передняя)
+                    desc="Cover",
+                    data=cover_data,
+                ))
             except Exception:
                 pass  # Если не удалось скачать обложку — не критично
 
@@ -294,8 +348,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
 @app.post("/api/fetch_playlist")
 async def api_fetch_playlist(req: PlaylistRequest):
     """Анализирует плейлист Spotify и возвращает список треков."""
-    playlist_id = extract_playlist_id(req.url)
-    playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks(playlist_id)
+    playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks(req.url)
 
     return {
         "playlist_name": playlist_name,
