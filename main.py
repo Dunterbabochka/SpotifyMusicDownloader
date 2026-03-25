@@ -10,8 +10,9 @@ import io
 import os
 import re
 import random
-import zipfile
 import traceback
+import tkinter as tk
+from tkinter import filedialog
 from pathlib import Path
 from typing import List, Dict, Any
 from urllib.request import urlopen
@@ -37,9 +38,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Папка для скачанных файлов
-DOWNLOADS_DIR = Path("downloads")
-DOWNLOADS_DIR.mkdir(exist_ok=True)
+# Папка для скачанных файлов (по умолчанию: Рабочий стол/SpotifyDownloads)
+default_path = os.path.join(os.path.expanduser("~"), "Desktop", "SpotifyDownloads")
+DOWNLOADS_DIR = Path(default_path)
+DOWNLOADS_DIR.mkdir(exist_ok=True, parents=True)
 
 # ─── Pydantic-модели ────────────────────────────────────────────────────────
 
@@ -208,11 +210,23 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         clean_title = sanitize_search_query(title)
         clean_artist = sanitize_search_query(artist)
 
-        # Основной запрос и запасные варианты
+        # Переводим миллисекунды Spotify в секунды для фильтра длительности
+        target_duration = track.get("duration_ms", 0) / 1000
+
+        # ═══ Поисковые запросы: 5 результатов, чтобы yt-dlp перебирал кандидатов ═══
+        # (ytmsearch не поддерживается — используем только ytsearch5)
         search_queries = [
-            f"{clean_title} {clean_artist}",   # полный запрос
-            f"{clean_title} {clean_artist} audio",  # с подсказкой "audio"
-            clean_title,                        # только название
+            f"ytsearch5:{clean_artist} - {clean_title} Topic",          # 1. Topic-каналы = официальные аудио YouTube Music
+            f"ytsearch5:{clean_artist} - {clean_title} official audio",  # 2. Официальное аудио
+            f"ytsearch5:{clean_artist} - {clean_title}",                # 3. Общий поиск (топ-5)
+        ]
+
+        # Бронебойный блэклист: ВСЕ вариации ремиксов, замедлений и ускорений
+        bad_words = [
+            "slowed", "reverb",
+            "sped up", "spedup", "speed up", "speedup",
+            "remix", "mashup", "8d", "tiktok",
+            "bass boosted", "instrumental", "karaoke",
         ]
 
         # progress_hook для отслеживания скачивания
@@ -226,6 +240,41 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     pct = round((downloaded / total) * 100, 1)
                     last_progress["value"] = pct
 
+        # ═══ Бронебойный match_filter с логированием ═══
+        def match_filter(info_dict):
+            """
+            Фильтрует видео по двум критериям:
+            1. Название: отклоняет slowed/reverb/remix/sped up и т.д.,
+               если оригинал Spotify НЕ содержит этих слов.
+            2. Длительность: допуск ±8 секунд от Spotify-трека.
+            Логирует каждое решение в консоль.
+            """
+            yt_title_raw = info_dict.get("title") or "Unknown"
+            yt_title = yt_title_raw.lower()
+            yt_duration = info_dict.get("duration")
+            spotify_title_lower = title.lower()
+
+            # ── Проверка 1: Слова-паразиты ──
+            for word in bad_words:
+                if word in yt_title and word not in spotify_title_lower:
+                    msg = f"Отклонено: найдено слово '{word}'"
+                    print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
+                    return msg
+
+            # ── Проверка 2: Длительность (±8 секунд) ──
+            if target_duration > 0 and yt_duration:
+                diff = abs(yt_duration - target_duration)
+                if diff > 8:
+                    msg = f"Отклонено: разница во времени {diff:.0f}с"
+                    print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}' ({yt_duration:.0f}с), Оригинал ({target_duration:.0f}с)")
+                    return msg
+
+            # ── Все проверки пройдены ──
+            dur_str = f"{yt_duration:.0f}с" if yt_duration else "?с"
+            print(f"[Фильтр] ✅ Принято: '{yt_title_raw}' ({dur_str})")
+            return None
+
+        # ═══ Основные настройки yt-dlp (со строгим фильтром) ═══
         ydl_opts = {
             "format": "bestaudio/best",
             "postprocessors": [{
@@ -237,13 +286,30 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             "quiet": True,
             "no_warnings": True,
             "progress_hooks": [progress_hook],
-            "default_search": "ytsearch",
+            "match_filter": match_filter,  # Строгий фильтр
             "noplaylist": True,
         }
 
-        # Если есть cookies.txt — подключаем
+        # ═══ Запасные настройки БЕЗ фильтра (парашют для редких треков) ═══
+        ydl_opts_fallback = {
+            "format": "bestaudio/best",
+            "postprocessors": [{
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "320",
+            }],
+            "outtmpl": str(DOWNLOADS_DIR / f"{safe_name}.%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "progress_hooks": [progress_hook],
+            "noplaylist": True,
+            # ⚠️ match_filter отсутствует — скачаем первый попавшийся результат
+        }
+
+        # Если есть cookies.txt — подключаем к обоим наборам настроек
         if COOKIES_FILE.exists():
             ydl_opts["cookiefile"] = str(COOKIES_FILE)
+            ydl_opts_fallback["cookiefile"] = str(COOKIES_FILE)
             print(f"🍪 Используем куки из {COOKIES_FILE}")
         else:
             print("⚠️  Файл cookies.txt не найден, пробуем скачать анонимно")
@@ -252,39 +318,73 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         loop = asyncio.get_event_loop()
 
         def do_download():
-            """Пробует скачать трек, перебирая поисковые запросы."""
+            """
+            Многоуровневый поиск трека:
+            Этап 1: Перебираем 3 поисковых запроса × 5 результатов каждый (со строгим фильтром).
+            Этап 2: Если всё отбраковано — один последний запрос БЕЗ фильтра (парашют).
+            """
             last_err = None
 
+            # ═══ ЭТАП 1: Строгий поиск (топ-5 с фильтром) ═══
             for query in search_queries:
                 try:
                     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        print(f"🔍 Поиск: ytsearch1:{query}")
-                        info = ydl.extract_info(f"ytsearch1:{query}", download=True)
+                        print(f"🔍 Поиск (строгий): {query}")
+                        info = ydl.extract_info(query, download=True)
 
-                        # Проверяем, что yt-dlp нашёл хотя бы один результат
                         if not info:
                             raise RuntimeError("yt-dlp вернул пустой результат")
 
-                        # ytsearch возвращает entries, обычный URL — нет
                         entries = info.get("entries", [info])
                         if not entries or not entries[0]:
-                            raise RuntimeError(f"Нет результатов для запроса: {query}")
+                            raise RuntimeError(f"Все результаты отбракованы фильтром: {query}")
 
-                    # Проверяем, создался ли итоговый mp3 файл
+                    # Проверяем файл: существует и весит > 50КБ
                     if output_path.exists():
+                        if output_path.stat().st_size < 50000:
+                            output_path.unlink(missing_ok=True)
+                            raise RuntimeError("Скачанный файл пустой или поврежден (< 50KB)")
+
                         print(f"✅ Скачан: {output_path.name}")
                         return  # Успешно!
                     else:
                         raise FileNotFoundError(
-                            f"Файл {output_path.name} не создан. Убедитесь, что FFmpeg установлен."
+                            f"Файл {output_path.name} не был создан FFmpeg."
                         )
 
                 except Exception as e:
                     print(f"⚠️  Запрос '{query}' не сработал: {e}")
                     last_err = e
+                    # Удаляем возможные обрезки перед следующей попыткой
+                    if output_path.exists():
+                        output_path.unlink(missing_ok=True)
                     continue
 
-            # Все запросы провалились
+            # ═══ ЭТАП 2: Запасной парашют (без фильтра, 1 результат) ═══
+            fallback_query = f"ytsearch1:{clean_artist} {clean_title}"
+            try:
+                print(f"🪂 Парашют (без фильтра): {fallback_query}")
+                with yt_dlp.YoutubeDL(ydl_opts_fallback) as ydl:
+                    info = ydl.extract_info(fallback_query, download=True)
+
+                    if not info:
+                        raise RuntimeError("Парашют: yt-dlp вернул пустой результат")
+
+                if output_path.exists():
+                    if output_path.stat().st_size < 50000:
+                        output_path.unlink(missing_ok=True)
+                        raise RuntimeError("Парашют: файл пустой или поврежден (< 50KB)")
+
+                    print(f"✅ Скачан (парашют): {output_path.name}")
+                    return  # Успешно через парашют!
+                else:
+                    raise FileNotFoundError(f"Парашют: файл {output_path.name} не создан.")
+
+            except Exception as e_fb:
+                print(f"❌ Парашют тоже не сработал: {e_fb}")
+                last_err = e_fb
+
+            # Всё провалилось — бросаем финальную ошибку
             raise RuntimeError(
                 f"Не удалось скачать трек '{title} - {artist}' ни по одному запросу. "
                 f"Последняя ошибка: {last_err}"
@@ -420,26 +520,32 @@ async def api_download_file(filename: str):
     )
 
 
-@app.get("/api/download_all")
-async def api_download_all():
-    """Создаёт ZIP-архив со всеми скачанными mp3 и отдаёт его."""
-    mp3_files = list(DOWNLOADS_DIR.glob("*.mp3"))
-    if not mp3_files:
-        raise HTTPException(status_code=404, detail="Нет скачанных файлов.")
+@app.post("/api/select_folder")
+async def api_select_folder():
+    """Вызывает системное окно выбора папки и сохраняет путь."""
+    global DOWNLOADS_DIR
 
-    # Создаём ZIP в памяти
-    zip_buffer = io.BytesIO()
-    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-        for mp3_file in mp3_files:
-            zf.write(mp3_file, mp3_file.name)
+    # Запускаем Tkinter в отдельном потоке, чтобы не блокировать FastAPI
+    loop = asyncio.get_event_loop()
 
-    zip_buffer.seek(0)
+    def select_dir():
+        root = tk.Tk()
+        root.withdraw()
+        # Выдвигаем окно поверх остальных
+        root.attributes('-topmost', True)
+        folder_path = filedialog.askdirectory(title="Выберите папку для сохранения музыки")
+        root.destroy()
+        return folder_path
 
-    return StreamingResponse(
-        zip_buffer,
-        media_type="application/zip",
-        headers={"Content-Disposition": "attachment; filename=spotify_downloads.zip"},
-    )
+    selected_folder = await loop.run_in_executor(None, select_dir)
+
+    if selected_folder:
+        DOWNLOADS_DIR = Path(selected_folder)
+        DOWNLOADS_DIR.mkdir(exist_ok=True, parents=True)
+        return {"status": "success", "folder": str(DOWNLOADS_DIR)}
+    else:
+        # Если пользователь отменил выбор, возвращаем текущую папку
+        return {"status": "cancelled", "folder": str(DOWNLOADS_DIR)}
 
 
 # ─── Статические файлы (фронтенд) ──────────────────────────────────────────

@@ -243,21 +243,31 @@
             </div>
 
             <!-- Поле ввода URL -->
-            <div class="flex-1 flex gap-3">
-                <div class="flex-1 relative">
-                    <input
-                        id="playlist-url"
-                        type="text"
-                        placeholder="Вставьте ссылку на плейлист Spotify..."
-                        class="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 text-sm focus:outline-none focus:border-spotify-green/50 focus:ring-1 focus:ring-spotify-green/30 transition-all duration-300"
-                    >
-                    <div id="input-spinner" class="hidden absolute right-3 top-1/2 -translate-y-1/2">
-                        <div class="spinner"></div>
+            <div class="flex-1 flex flex-col gap-2">
+                <div class="flex gap-3">
+                    <div class="flex-1 relative">
+                        <input
+                            id="playlist-url"
+                            type="text"
+                            placeholder="Вставьте ссылку на плейлист Spotify..."
+                            class="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 text-sm focus:outline-none focus:border-spotify-green/50 focus:ring-1 focus:ring-spotify-green/30 transition-all duration-300"
+                        >
+                        <div id="input-spinner" class="hidden absolute right-3 top-1/2 -translate-y-1/2">
+                            <div class="spinner"></div>
+                        </div>
                     </div>
-                </div>
-                <button
-                    id="btn-analyze"
-                    onclick="analyzePlaylist()"
+                    
+                    <button
+                        onclick="selectFolder()"
+                        class="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 transition flex items-center gap-2 flex-shrink-0"
+                        title="Выбрать папку для сохранения"
+                    >
+                        📁 Выбрать папку
+                    </button>
+
+                    <button
+                        id="btn-analyze"
+                        onclick="analyzePlaylist()"
                     class="btn-spotify px-6 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2 whitespace-nowrap"
                 >
                     <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
@@ -265,6 +275,12 @@
                     </svg>
                     Анализировать
                 </button>
+                </div>
+                <!-- Метка пути сохранения -->
+                <div class="flex items-center gap-2 px-1">
+                    <span class="text-xs text-white/50">Сохраняем в:</span>
+                    <span id="save-path-label" class="text-xs text-spotify-green truncate" style="max-width: 400px;">По умолчанию (Рабочий стол/SpotifyDownloads)</span>
+                </div>
             </div>
         </div>
     </header>
@@ -351,17 +367,6 @@
                 </div>
 
                 <div class="flex items-center gap-3">
-                    <button
-                        id="btn-zip"
-                        onclick="downloadZip()"
-                        class="hidden px-4 py-2 rounded-xl text-xs font-medium text-spotify-light border border-white/10 hover:bg-white/5 transition flex items-center gap-2"
-                    >
-                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125z"/>
-                        </svg>
-                        Скачать ZIP
-                    </button>
-
                     <span id="selected-count" class="text-spotify-light/60 text-xs"></span>
                 </div>
             </div>
@@ -371,6 +376,6 @@
     <!-- ═══════════════ ТОСТ-УВЕДОМЛЕНИЯ ═══════════════ -->
     <div id="toast-container" class="fixed top-20 right-4 z-[100] flex flex-col gap-2"></div>
 
-    <script src="/app.js"></script>
+    <script src="/app.js?v=1.1"></script>
 </body>
 </html>

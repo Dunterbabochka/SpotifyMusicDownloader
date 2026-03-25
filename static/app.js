@@ -23,10 +23,10 @@ const $errorText = document.getElementById('error-text');
 const $bottomBar = document.getElementById('bottom-bar');
 const $btnDownload = document.getElementById('btn-download');
 const $btnDownloadText = document.getElementById('btn-download-text');
-const $btnZip = document.getElementById('btn-zip');
 const $progressText = document.getElementById('progress-text');
 const $globalProgressBar = document.getElementById('global-progress-bar');
 const $selectedCount = document.getElementById('selected-count');
+const $savePathLabel = document.getElementById('save-path-label');
 
 // ─── Анализ плейлиста ──────────────────────────────────────────────────────
 
@@ -170,7 +170,6 @@ function startDownload() {
     isDownloading = true;
     $btnDownload.disabled = true;
     $btnDownloadText.textContent = 'Скачивание...';
-    $btnZip.classList.add('hidden');
     $globalProgressBar.style.width = '0%';
     $progressText.textContent = `0 / ${selectedTracks.length}`;
 
@@ -238,12 +237,7 @@ function onAllDone(totalTracks) {
     $btnDownload.disabled = false;
     $btnDownloadText.textContent = 'Скачать выбранные';
 
-    // Показать кнопку ZIP, если есть скачанные файлы
-    if (Object.keys(downloadedFiles).length > 0) {
-        $btnZip.classList.remove('hidden');
-    }
-
-    showToast('Скачивание завершено!', 'success');
+    showToast(`✅ Все треки успешно сохранены в папку!`, 'success');
 }
 
 // ─── Обновление UI статуса трека ───────────────────────────────────────────
@@ -322,10 +316,19 @@ function getSelectedTracks() {
     return allTracks.filter(t => selectedIds.has(t.id));
 }
 
-// ─── Скачивание ZIP-архива ─────────────────────────────────────────────────
+// ─── Выбор папки для сохранения ──────────────────────────────────────────────
 
-function downloadZip() {
-    window.location.href = '/api/download_all';
+async function selectFolder() {
+    try {
+        const response = await fetch('/api/select_folder', { method: 'POST' });
+        const data = await response.json();
+        if (data.status === 'success') {
+            $savePathLabel.textContent = data.folder;
+            showToast('Папка для сохранения изменена!', 'success');
+        }
+    } catch (error) {
+        showToast('Не удалось открыть диалог выбора папки.', 'error');
+    }
 }
 
 // ─── Утилиты UI ────────────────────────────────────────────────────────────
