@@ -84,6 +84,16 @@
             scrollbar-color: rgba(255, 255, 255, 0.1) transparent;
         }
 
+        /* Фикс для автозаполнения браузера (чтобы поле ввода не становилось белым) */
+        input:-webkit-autofill,
+        input:-webkit-autofill:hover, 
+        input:-webkit-autofill:focus, 
+        input:-webkit-autofill:active{
+            -webkit-box-shadow: 0 0 0 30px #1a1a2e inset !important;
+            -webkit-text-fill-color: white !important;
+            transition: background-color 5000s ease-in-out 0s;
+        }
+
         body {
             background: #0a0a0f;
             font-family: 'Inter', system-ui, sans-serif;
@@ -309,7 +319,7 @@
                             ⚙️ Источники
                         </button>
                         <div id="services-menu"
-                            class="hidden absolute right-0 mt-3 w-56 glass-strong rounded-xl p-3 shadow-2xl z-[100] animate-fade-in flex flex-col gap-2">
+                            class="hidden absolute right-0 mt-3 w-56 bg-spotify-dark/95 border border-white/10 rounded-xl p-3 shadow-[0_0_30px_rgba(0,0,0,0.8)] z-[100] animate-fade-in flex flex-col gap-2">
                             <label
                                 class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
                                 <input type="checkbox" value="yt" class="custom-checkbox service-cb" checked>
