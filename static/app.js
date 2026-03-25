@@ -124,9 +124,16 @@ function renderTracks(tracks) {
                  onerror="this.style.display='none'">
 
             <!-- Инфо о треке -->
-            <div class="flex-1 min-w-0">
+            <div class="flex-1 min-w-0 pr-4">
                 <p class="text-sm font-medium text-white truncate">${escapeHtml(track.title)}</p>
                 <p class="text-xs text-spotify-light truncate">${escapeHtml(track.artist)} · ${escapeHtml(track.album)}</p>
+            </div>
+
+            <!-- Новый тонкий прогресс-бар по центру -->
+            <div class="progress-bar-container hidden" id="progress-container-${track.id}" style="flex: 1; margin: 0 20px;">
+                <div class="progress-bar-bg" style="height: 6px;">
+                    <div id="progress-bar-${track.id}" class="progress-bar-fill" style="width: 0%"></div>
+                </div>
             </div>
 
             <!-- Длительность -->
@@ -141,18 +148,7 @@ function renderTracks(tracks) {
             <div id="download-btn-${track.id}" class="flex-shrink-0 w-8"></div>
         `;
 
-        // Прогресс-бар под строкой
-        const progressRow = document.createElement('div');
-        progressRow.id = `progress-row-${track.id}`;
-        progressRow.className = 'hidden px-5 pb-2';
-        progressRow.innerHTML = `
-            <div class="progress-bar-bg ml-[102px]">
-                <div id="progress-bar-${track.id}" class="progress-bar-fill" style="width: 0%"></div>
-            </div>
-        `;
-
         $tracksList.appendChild(row);
-        $tracksList.appendChild(progressRow);
     });
 }
 
@@ -176,13 +172,15 @@ function startDownload() {
     let completed = 0;
     const totalTracks = selectedTracks.length;
 
+    const selectedServices = Array.from(document.querySelectorAll('.service-cb:checked')).map(cb => cb.value);
+
     // WebSocket подключение
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     ws = new WebSocket(`${protocol}//${window.location.host}/ws/download`);
 
     ws.onopen = () => {
         // Отправляем список треков
-        ws.send(JSON.stringify({ tracks: selectedTracks }));
+        ws.send(JSON.stringify({ tracks: selectedTracks, services: selectedServices }));
     };
 
     ws.onmessage = (event) => {
@@ -244,7 +242,7 @@ function onAllDone(totalTracks) {
 
 function updateTrackStatus(trackId, status, progress, error, filename) {
     const $status = document.getElementById(`status-${trackId}`);
-    const $progressRow = document.getElementById(`progress-row-${trackId}`);
+    const $progressContainer = document.getElementById(`progress-container-${trackId}`);
     const $progressBar = document.getElementById(`progress-bar-${trackId}`);
     const $downloadBtn = document.getElementById(`download-btn-${trackId}`);
 
@@ -253,7 +251,7 @@ function updateTrackStatus(trackId, status, progress, error, filename) {
     switch (status) {
         case 'searching':
             $status.innerHTML = `<span class="status-badge bg-blue-500/20 text-blue-300">🔍 Поиск...</span>`;
-            $progressRow.classList.remove('hidden');
+            if ($progressContainer) $progressContainer.classList.remove('hidden');
             $progressBar.style.width = '0%';
             $progressBar.classList.remove('error');
             break;
@@ -399,5 +397,23 @@ function showToast(message, type = 'info') {
 $url.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
         analyzePlaylist();
+    }
+});
+
+// ─── Управление dropdown сервисов ───────────────────────────────────────────
+
+function toggleServicesMenu() {
+    const menu = document.getElementById('services-menu');
+    if (menu) {
+        menu.classList.toggle('hidden');
+    }
+}
+
+// Закрывать при клике вне меню
+document.addEventListener('click', (e) => {
+    const btn = document.getElementById('btn-services');
+    const menu = document.getElementById('services-menu');
+    if (btn && menu && !btn.contains(e.target) && !menu.contains(e.target)) {
+        menu.classList.add('hidden');
     }
 });

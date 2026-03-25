@@ -1,10 +1,12 @@
 <!DOCTYPE html>
 <html lang="ru" class="dark">
+
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Spotify Music Downloader</title>
-    <meta name="description" content="Скачивайте плейлисты Spotify в MP3 с обложками и тегами. Бесплатно и без регистрации.">
+    <meta name="description"
+        content="Скачивайте плейлисты Spotify в MP3 с обложками и тегами. Бесплатно и без регистрации.">
 
     <!-- Tailwind CSS v3 CDN -->
     <script src="https://cdn.tailwindcss.com"></script>
@@ -54,18 +56,32 @@
     <!-- Google Fonts: Inter -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap"
+        rel="stylesheet">
 
     <style>
         /* Скрываем стандартный скроллбар, оставляем тонкий кастомный */
-        ::-webkit-scrollbar { width: 6px; }
-        ::-webkit-scrollbar-track { background: transparent; }
-        ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 3px; }
-        ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
+        ::-webkit-scrollbar {
+            width: 6px;
+        }
 
-        html, body {
+        ::-webkit-scrollbar-track {
+            background: transparent;
+        }
+
+        ::-webkit-scrollbar-thumb {
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 3px;
+        }
+
+        ::-webkit-scrollbar-thumb:hover {
+            background: rgba(255, 255, 255, 0.2);
+        }
+
+        html,
+        body {
             scrollbar-width: thin;
-            scrollbar-color: rgba(255,255,255,0.1) transparent;
+            scrollbar-color: rgba(255, 255, 255, 0.1) transparent;
         }
 
         body {
@@ -103,17 +119,19 @@
             -webkit-appearance: none;
             width: 18px;
             height: 18px;
-            border: 2px solid rgba(255,255,255,0.2);
+            border: 2px solid rgba(255, 255, 255, 0.2);
             border-radius: 4px;
             cursor: pointer;
             transition: all 0.2s ease;
             position: relative;
             flex-shrink: 0;
         }
+
         .custom-checkbox:checked {
             background: #1DB954;
             border-color: #1DB954;
         }
+
         .custom-checkbox:checked::after {
             content: '';
             position: absolute;
@@ -125,8 +143,9 @@
             border-width: 0 2px 2px 0;
             transform: rotate(45deg);
         }
+
         .custom-checkbox:hover {
-            border-color: rgba(255,255,255,0.4);
+            border-color: rgba(255, 255, 255, 0.4);
         }
 
         /* Прогресс-бар */
@@ -136,12 +155,14 @@
             overflow: hidden;
             height: 4px;
         }
+
         .progress-bar-fill {
             height: 100%;
             border-radius: 4px;
             background: linear-gradient(90deg, #1DB954, #1ed760);
             transition: width 0.3s ease;
         }
+
         .progress-bar-fill.error {
             background: linear-gradient(90deg, #e74c3c, #ff6b6b);
         }
@@ -150,6 +171,7 @@
         .track-row {
             transition: all 0.2s ease;
         }
+
         .track-row:hover {
             background: rgba(255, 255, 255, 0.04);
         }
@@ -157,10 +179,9 @@
         /* Shimmer-эффект загрузки */
         .shimmer {
             background: linear-gradient(90deg,
-                rgba(255,255,255,0.03) 25%,
-                rgba(255,255,255,0.08) 50%,
-                rgba(255,255,255,0.03) 75%
-            );
+                    rgba(255, 255, 255, 0.03) 25%,
+                    rgba(255, 255, 255, 0.08) 50%,
+                    rgba(255, 255, 255, 0.03) 75%);
             background-size: 200% 100%;
             animation: shimmer 2s linear infinite;
         }
@@ -171,13 +192,16 @@
             transition: all 0.3s ease;
             box-shadow: 0 4px 15px rgba(29, 185, 84, 0.3);
         }
+
         .btn-spotify:hover {
             transform: translateY(-1px);
             box-shadow: 0 6px 25px rgba(29, 185, 84, 0.4);
         }
+
         .btn-spotify:active {
             transform: translateY(0);
         }
+
         .btn-spotify:disabled {
             opacity: 0.5;
             cursor: not-allowed;
@@ -187,15 +211,18 @@
 
         /* Спиннер */
         .spinner {
-            border: 2px solid rgba(255,255,255,0.1);
+            border: 2px solid rgba(255, 255, 255, 0.1);
             border-top: 2px solid #1DB954;
             border-radius: 50%;
             width: 20px;
             height: 20px;
             animation: spin 0.8s linear infinite;
         }
+
         @keyframes spin {
-            to { transform: rotate(360deg); }
+            to {
+                transform: rotate(360deg);
+            }
         }
 
         /* Нижняя панель */
@@ -210,8 +237,12 @@
         .toast {
             animation: slideUp 0.4s ease-out, fadeOut 0.4s ease-out 2.6s forwards;
         }
+
         @keyframes fadeOut {
-            to { opacity: 0; transform: translateY(-10px); }
+            to {
+                opacity: 0;
+                transform: translateY(-10px);
+            }
         }
 
         /* Статус-бейдж */
@@ -224,6 +255,7 @@
         }
     </style>
 </head>
+
 <body class="bg-gradient-main min-h-screen text-white">
 
     <!-- ═══════════════ HEADER ═══════════════ -->
@@ -231,9 +263,11 @@
         <div class="max-w-5xl mx-auto px-4 py-4 flex items-center gap-4">
             <!-- Логотип -->
             <div class="flex items-center gap-3 flex-shrink-0">
-                <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-spotify-green to-emerald-400 flex items-center justify-center shadow-lg shadow-spotify-green/20">
+                <div
+                    class="w-10 h-10 rounded-xl bg-gradient-to-br from-spotify-green to-emerald-400 flex items-center justify-center shadow-lg shadow-spotify-green/20">
                     <svg class="w-6 h-6 text-white" fill="currentColor" viewBox="0 0 24 24">
-                        <path d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z"/>
+                        <path
+                            d="M12 0C5.4 0 0 5.4 0 12s5.4 12 12 12 12-5.4 12-12S18.66 0 12 0zm5.521 17.34c-.24.359-.66.48-1.021.24-2.82-1.74-6.36-2.101-10.561-1.141-.418.122-.779-.179-.899-.539-.12-.421.18-.78.54-.9 4.56-1.021 8.52-.6 11.64 1.32.42.18.479.659.301 1.02zm1.44-3.3c-.301.42-.841.6-1.262.3-3.239-1.98-8.159-2.58-11.939-1.38-.479.12-1.02-.12-1.14-.6-.12-.48.12-1.021.6-1.141C9.6 9.9 15 10.561 18.72 12.84c.361.181.54.78.241 1.2zm.12-3.36C15.24 8.4 8.82 8.16 5.16 9.301c-.6.179-1.2-.181-1.38-.721-.18-.601.18-1.2.72-1.381 4.26-1.26 11.28-1.02 15.721 1.621.539.3.719 1.02.419 1.56-.299.421-1.02.599-1.559.3z" />
                     </svg>
                 </div>
                 <div>
@@ -246,40 +280,64 @@
             <div class="flex-1 flex flex-col gap-2">
                 <div class="flex gap-3">
                     <div class="flex-1 relative">
-                        <input
-                            id="playlist-url"
-                            type="text"
-                            placeholder="Вставьте ссылку на плейлист Spotify..."
-                            class="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 text-sm focus:outline-none focus:border-spotify-green/50 focus:ring-1 focus:ring-spotify-green/30 transition-all duration-300"
-                        >
+                        <input id="playlist-url" type="text"
+                            placeholder="Введите ссылку на Spotify плейлист или трек..."
+                            class="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 text-sm focus:outline-none focus:border-spotify-green/50 focus:ring-1 focus:ring-spotify-green/30 transition-all duration-300">
                         <div id="input-spinner" class="hidden absolute right-3 top-1/2 -translate-y-1/2">
                             <div class="spinner"></div>
                         </div>
                     </div>
-                    
-                    <button
-                        onclick="selectFolder()"
+
+                    <button onclick="selectFolder()"
                         class="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 transition flex items-center gap-2 flex-shrink-0"
-                        title="Выбрать папку для сохранения"
-                    >
+                        title="Выбрать папку для сохранения">
                         📁 Выбрать папку
                     </button>
 
-                    <button
-                        id="btn-analyze"
-                        onclick="analyzePlaylist()"
-                    class="btn-spotify px-6 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2 whitespace-nowrap"
-                >
-                    <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z"/>
-                    </svg>
-                    Анализировать
-                </button>
+                    <button id="btn-analyze" onclick="analyzePlaylist()"
+                        class="btn-spotify px-6 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2 whitespace-nowrap">
+                        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round"
+                                d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+                        </svg>
+                        Поиск
+                    </button>
+
+                    <div class="relative">
+                        <button id="btn-services" onclick="toggleServicesMenu()"
+                            class="px-4 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 transition whitespace-nowrap">
+                            ⚙️ Источники
+                        </button>
+                        <div id="services-menu"
+                            class="hidden absolute right-0 mt-3 w-56 glass-strong rounded-xl p-3 shadow-2xl z-[100] animate-fade-in flex flex-col gap-2">
+                            <label
+                                class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" value="yt" class="custom-checkbox service-cb" checked>
+                                <span class="text-sm">YouTube / YT Music</span>
+                            </label>
+                            <label
+                                class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" value="sc" class="custom-checkbox service-cb" checked>
+                                <span class="text-sm">SoundCloud</span>
+                            </label>
+                            <label
+                                class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" value="ym" class="custom-checkbox service-cb" checked>
+                                <span class="text-sm">Yandex Music</span>
+                            </label>
+                            <label
+                                class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" value="mp3party" class="custom-checkbox service-cb" checked>
+                                <span class="text-sm">MP3Party</span>
+                            </label>
+                        </div>
+                    </div>
                 </div>
                 <!-- Метка пути сохранения -->
                 <div class="flex items-center gap-2 px-1">
                     <span class="text-xs text-white/50">Сохраняем в:</span>
-                    <span id="save-path-label" class="text-xs text-spotify-green truncate" style="max-width: 400px;">По умолчанию (Рабочий стол/SpotifyDownloads)</span>
+                    <span id="save-path-label" class="text-xs text-spotify-green truncate" style="max-width: 400px;">По
+                        умолчанию (Рабочий стол/SpotifyDownloads)</span>
                 </div>
             </div>
         </div>
@@ -290,9 +348,12 @@
 
         <!-- Приветственный экран (до анализа) -->
         <div id="welcome-screen" class="flex flex-col items-center justify-center py-24 animate-fade-in">
-            <div class="w-20 h-20 rounded-2xl bg-gradient-to-br from-spotify-green/20 to-emerald-400/10 flex items-center justify-center mb-6">
-                <svg class="w-10 h-10 text-spotify-green" fill="none" stroke="currentColor" stroke-width="1.5" viewBox="0 0 24 24">
-                    <path stroke-linecap="round" stroke-linejoin="round" d="M9 9l10.5-3m0 6.553v3.75a2.25 2.25 0 01-1.632 2.163l-1.32.377a1.803 1.803 0 11-.99-3.467l2.31-.66a2.25 2.25 0 001.632-2.163zm0 0V2.25L9 5.25v10.303m0 0v3.75a2.25 2.25 0 01-1.632 2.163l-1.32.377a1.803 1.803 0 01-.99-3.467l2.31-.66A2.25 2.25 0 009 15.553z"/>
+            <div
+                class="w-20 h-20 rounded-2xl bg-gradient-to-br from-spotify-green/20 to-emerald-400/10 flex items-center justify-center mb-6">
+                <svg class="w-10 h-10 text-spotify-green" fill="none" stroke="currentColor" stroke-width="1.5"
+                    viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round"
+                        d="M9 9l10.5-3m0 6.553v3.75a2.25 2.25 0 01-1.632 2.163l-1.32.377a1.803 1.803 0 11-.99-3.467l2.31-.66a2.25 2.25 0 001.632-2.163zm0 0V2.25L9 5.25v10.303m0 0v3.75a2.25 2.25 0 01-1.632 2.163l-1.32.377a1.803 1.803 0 01-.99-3.467l2.31-.66A2.25 2.25 0 009 15.553z" />
                 </svg>
             </div>
             <h2 class="text-2xl font-bold mb-2">Скачайте свою музыку</h2>
@@ -312,10 +373,12 @@
                     <p id="playlist-count" class="text-spotify-light/60 text-xs mt-1"></p>
                 </div>
                 <div class="flex items-center gap-3 flex-shrink-0">
-                    <button onclick="toggleAll(true)" class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
+                    <button onclick="toggleAll(true)"
+                        class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
                         Выбрать все
                     </button>
-                    <button onclick="toggleAll(false)" class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
+                    <button onclick="toggleAll(false)"
+                        class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
                         Снять все
                     </button>
                 </div>
@@ -333,8 +396,10 @@
         <div id="error-container" class="hidden animate-slide-up">
             <div class="glass rounded-2xl p-6 border-red-500/20 text-center">
                 <div class="w-12 h-12 rounded-full bg-red-500/10 flex items-center justify-center mx-auto mb-3">
-                    <svg class="w-6 h-6 text-red-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z"/>
+                    <svg class="w-6 h-6 text-red-400" fill="none" stroke="currentColor" stroke-width="2"
+                        viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round"
+                            d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
                     </svg>
                 </div>
                 <p id="error-text" class="text-red-300 text-sm"></p>
@@ -352,13 +417,11 @@
 
             <div class="flex items-center justify-between">
                 <div class="flex items-center gap-4">
-                    <button
-                        id="btn-download"
-                        onclick="startDownload()"
-                        class="btn-spotify px-6 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2"
-                    >
+                    <button id="btn-download" onclick="startDownload()"
+                        class="btn-spotify px-6 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
-                            <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3"/>
+                            <path stroke-linecap="round" stroke-linejoin="round"
+                                d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" />
                         </svg>
                         <span id="btn-download-text">Скачать выбранные</span>
                     </button>
@@ -378,4 +441,5 @@
 
     <script src="/app.js?v=1.1"></script>
 </body>
+
 </html>

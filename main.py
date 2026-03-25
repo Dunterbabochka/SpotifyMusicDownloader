@@ -72,17 +72,27 @@ def fetch_playlist_tracks(playlist_url: str) -> tuple[str, str, str, List[Dict[s
     """
     client = SpotifyClient()
     try:
-        playlist_data = client.get_playlist_info(playlist_url)
+        if "/track/" in playlist_url:
+            track_data = client.get_track_info(playlist_url)
+            # Create a mock playlist wrapper
+            playlist_data = {
+                "name": track_data.get("name", "Single Track"),
+                "images": track_data.get("album", {}).get("images", []),
+                "owner": {"display_name": track_data.get("artists", [{}])[0].get("name", "Unknown") if isinstance(track_data.get("artists"), list) else "Unknown"},
+                "tracks": [track_data]
+            }
+        else:
+            playlist_data = client.get_playlist_info(playlist_url)
     except Exception as e:
         raise HTTPException(
             status_code=400,
-            detail=f"Не удалось получить данные плейлиста Spotify: {e}",
+            detail=f"Не удалось получить данные Spotify: {e}",
         )
     finally:
         client.close()
 
     if not playlist_data:
-        raise HTTPException(status_code=404, detail="Плейлист не найден.")
+        raise HTTPException(status_code=404, detail="Плейлист или трек не найден.")
 
     # Название плейлиста
     playlist_name = playlist_data.get("name", "Неизвестный плейлист")
@@ -332,7 +342,7 @@ async def fallback_download_mp3party(
         return False
 
 
-async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int):
+async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int, services: list):
     """
     Скачивает один трек с YouTube через yt-dlp,
     прописывает ID3-теги и обложку из Spotify.
@@ -375,15 +385,18 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
 
         # ═══ Поисковые запросы (цепочка по ТЗ) ═══
         search_plan = []
-        if isrc:
+        if isrc and "yt" in services:
             # Шаг 1: Точный поиск по ISRC (качаем без строгих фильтров времени и названий)
             search_plan.append((f"ytsearch1:\"{isrc}\"", False))
             
-        search_plan.extend([
-            (f"ytmsearch3:{clean_artist} - {clean_title}", True),               # Шаг 2: YouTube Music
-            (f"scsearch3:{clean_artist} - {clean_title}", True),                # Шаг 3: SoundCloud
-            (f"ytsearch3:{clean_artist} - {clean_title} official audio", True), # Шаг 4: Официальное аудио
-        ])
+        if "yt" in services:
+            search_plan.append((f"ytmsearch3:{clean_artist} - {clean_title}", True))               # Шаг 2: YouTube Music
+        
+        if "sc" in services:
+            search_plan.append((f"scsearch3:{clean_artist} - {clean_title}", True))                # Шаг 3: SoundCloud
+            
+        if "yt" in services:
+            search_plan.append((f"ytsearch3:{clean_artist} - {clean_title} official audio", True)) # Шаг 4: Официальное аудио
 
         # Бронебойный блэклист: ВСЕ вариации ремиксов, замедлений и ускорений
         bad_words = [
@@ -521,7 +534,8 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     continue
 
             # ═══ ЭТАП 2: Запасной парашют (без фильтра, 1 результат) ═══
-            fallback_query = f"ytsearch1:{clean_artist} {clean_title}"
+            if "yt" in services:
+                fallback_query = f"ytsearch1:{clean_artist} {clean_title}"
             try:
                 print(f"🪂 Парашют (без фильтра): {fallback_query}")
                 opts_fallback = get_ydl_opts(use_strict=False)
@@ -544,7 +558,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             except Exception as e_fb:
                 print(f"❌ Парашют тоже не сработал: {e_fb}")
                 last_err = e_fb
-
+            
             # Возвращаем ошибку вместо raise — дадим шанс mp3party
             return last_err
 
@@ -561,7 +575,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         ydl_result = await download_task
 
         # ═══ ЭТАП 3 (Шаг 6): mp3party.net — последняя инстанция ═══
-        if not output_path.exists():
+        if not output_path.exists() and "mp3party" in services:
             print(f"🌐 Все yt-dlp запросы провалились. Пробуем mp3party.net...")
             await send_status("searching", 0)
 
@@ -575,13 +589,12 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
 
             if not mp3party_ok:
                 raise RuntimeError(
-                    f"Не удалось скачать трек '{title} - {artist}' ни по одному запросу "
-                    f"(включая mp3party.net). Последняя ошибка yt-dlp: {ydl_result}"
+                    f"Не удалось скачать трек '{title} - {artist}' ни по одному запросу. Последняя ошибка yt-dlp: {ydl_result}"
                 )
 
         # Финальная проверка
         if not output_path.exists():
-            raise FileNotFoundError(f"Файл не был создан: {output_path}")
+            raise FileNotFoundError(f"Файл не был создан: {output_path} (возможно не были выбраны сервисы)")
 
         # 2. Тегирование — запись метаданных ID3
         await send_status("tagging", 100)
@@ -650,6 +663,7 @@ async def ws_download(websocket: WebSocket):
         # Получаем список треков от клиента
         data = await websocket.receive_json()
         tracks = data.get("tracks", [])
+        services = data.get("services", ["yt", "sc", "ym", "mp3party"])
 
         if not tracks:
             await websocket.send_json({"error": "Список треков пуст."})
@@ -664,7 +678,7 @@ async def ws_download(websocket: WebSocket):
                 # Случайная задержка перед загрузкой (имитация реального пользователя)
                 delay = random.uniform(1, 3)
                 await asyncio.sleep(delay)
-                await download_track(track_data, websocket, i)
+                await download_track(track_data, websocket, i, services)
 
         # Запускаем все задачи параллельно
         tasks = [worker(track, i) for i, track in enumerate(tracks)]
