@@ -306,25 +306,34 @@ async def fallback_download_mp3party(
 
                 print(f"[mp3party] ✅ Кандидат прошёл фильтры: {link_text} (ID: {track_id})")
 
-                # ── 4. Скачиваем mp3 напрямую ──
+                # ── 4. Скачиваем mp3 ──
+                # Сначала пробуем /online/ URL (стриминг, работает без сессии)
+                online_url = f"https://dl2.mp3party.net/online/{track_id}.mp3"
                 download_url = f"https://dl2.mp3party.net/download/{track_id}"
-                print(f"[mp3party] ⬇️  Скачиваю: {download_url}")
+                
+                dl_headers = {**headers, "Referer": f"https://mp3party.net/music/{track_id}"}
+                
+                data = None
+                for url in [online_url, download_url]:
+                    try:
+                        print(f"[mp3party] ⬇️  Пробую: {url}")
+                        async with session.get(url, headers=dl_headers, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True) as mp3_resp:
+                            if mp3_resp.status == 200:
+                                chunk = await mp3_resp.read()
+                                if len(chunk) > 50000:
+                                    data = chunk
+                                    print(f"[mp3party] ✅ Получен файл: {len(chunk) // 1024} KB")
+                                    break
+                                else:
+                                    print(f"[mp3party] ⚠️ Слишком маленький ({len(chunk)} байт), пробую следующий URL")
+                            else:
+                                print(f"[mp3party] ⚠️ HTTP {mp3_resp.status}")
+                    except Exception as dl_err:
+                        print(f"[mp3party] ⚠️ Ошибка загрузки: {dl_err}")
 
-                async with session.get(download_url, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as mp3_resp:
-                    if mp3_resp.status != 200:
-                        # Попробуем альтернативный домен
-                        alt_url = f"https://dl.mp3party.net/download/{track_id}"
-                        async with session.get(alt_url, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as alt_resp:
-                            if alt_resp.status != 200:
-                                print(f"[mp3party] ❌ HTTP {mp3_resp.status}/{alt_resp.status} при скачивании")
-                                continue
-                            data = await alt_resp.read()
-                    else:
-                        data = await mp3_resp.read()
-
-                # Проверяем размер (>50KB)
-                if len(data) < 50000:
-                    print(f"[mp3party] ❌ Файл слишком маленький ({len(data)} байт)")
+                # Проверяем, что хотя бы один URL отдал данные
+                if not data or len(data) < 50000:
+                    print(f"[mp3party] ❌ Не удалось скачать файл (data={len(data) if data else 0} байт)")
                     continue
 
                 # Сохраняем
@@ -536,28 +545,28 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             # ═══ ЭТАП 2: Запасной парашют (без фильтра, 1 результат) ═══
             if "yt" in services:
                 fallback_query = f"ytsearch1:{clean_artist} {clean_title}"
-            try:
-                print(f"🪂 Парашют (без фильтра): {fallback_query}")
-                opts_fallback = get_ydl_opts(use_strict=False)
-                with yt_dlp.YoutubeDL(opts_fallback) as ydl:
-                    info = ydl.extract_info(fallback_query, download=True)
+                try:
+                    print(f"🪂 Парашют (без фильтра): {fallback_query}")
+                    opts_fallback = get_ydl_opts(use_strict=False)
+                    with yt_dlp.YoutubeDL(opts_fallback) as ydl:
+                        info = ydl.extract_info(fallback_query, download=True)
 
-                    if not info:
-                        raise RuntimeError("Парашют: yt-dlp вернул пустой результат")
+                        if not info:
+                            raise RuntimeError("Парашют: yt-dlp вернул пустой результат")
 
-                if output_path.exists():
-                    if output_path.stat().st_size < 50000:
-                        output_path.unlink(missing_ok=True)
-                        raise RuntimeError("Парашют: файл пустой или поврежден (< 50KB)")
+                    if output_path.exists():
+                        if output_path.stat().st_size < 50000:
+                            output_path.unlink(missing_ok=True)
+                            raise RuntimeError("Парашют: файл пустой или поврежден (< 50KB)")
 
-                    print(f"✅ Скачан (парашют): {output_path.name}")
-                    return  # Успешно через парашют!
-                else:
-                    raise FileNotFoundError(f"Парашют: файл {output_path.name} не создан.")
+                        print(f"✅ Скачан (парашют): {output_path.name}")
+                        return  # Успешно через парашют!
+                    else:
+                        raise FileNotFoundError(f"Парашют: файл {output_path.name} не создан.")
 
-            except Exception as e_fb:
-                print(f"❌ Парашют тоже не сработал: {e_fb}")
-                last_err = e_fb
+                except Exception as e_fb:
+                    print(f"❌ Парашют тоже не сработал: {e_fb}")
+                    last_err = e_fb
             
             # Возвращаем ошибку вместо raise — дадим шанс mp3party
             return last_err
