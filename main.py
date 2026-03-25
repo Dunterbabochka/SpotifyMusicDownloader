@@ -6,6 +6,7 @@ REST API + WebSocket для скачивания плейлистов Spotify ч
 """
 
 import asyncio
+import difflib
 import io
 import os
 import re
@@ -16,6 +17,10 @@ from tkinter import filedialog
 from pathlib import Path
 from typing import List, Dict, Any
 from urllib.request import urlopen
+from urllib.parse import unquote, urljoin
+
+import aiohttp
+from bs4 import BeautifulSoup
 
 from spotify_scraper import SpotifyClient
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
@@ -138,6 +143,10 @@ def fetch_playlist_tracks(playlist_url: str) -> tuple[str, str, str, List[Dict[s
         # ID трека
         track_id = track.get("id") or track.get("uri") or f"track_{i}"
 
+        # ISRC (International Standard Recording Code)
+        external_ids = track.get("external_ids", {})
+        isrc = external_ids.get("isrc") if isinstance(external_ids, dict) else None
+
         # Длительность
         duration_ms = track.get("duration_ms", 0)
 
@@ -148,6 +157,7 @@ def fetch_playlist_tracks(playlist_url: str) -> tuple[str, str, str, List[Dict[s
             "album": album,
             "cover_url": cover_url,
             "duration_ms": duration_ms,
+            "isrc": isrc,
         })
 
     return playlist_name, playlist_image, playlist_owner, tracks
@@ -166,11 +176,160 @@ def sanitize_filename(name: str) -> str:
 
 def sanitize_search_query(text: str) -> str:
     """Очищает строку от спецсимволов для поиска на YouTube."""
-    # Убираем скобки, кавычки, запятые, дефисы и прочие символы
     text = re.sub(r'[()\[\]{}<>"\',;:!@#$%^&*+=|~`/\\]', ' ', text)
-    # Схлопываем множественные пробелы
     text = re.sub(r'\s+', ' ', text).strip()
     return text
+
+
+def _parse_duration_str(dur_str: str) -> int:
+    """Парсит строку вида '02:15' или '1:02:15' в секунды."""
+    parts = dur_str.strip().split(":")
+    try:
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        elif len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    except ValueError:
+        pass
+    return 0
+
+
+async def fallback_download_mp3party(
+    artist: str,
+    title: str,
+    output_path: Path,
+    target_duration: float,
+    bad_words: list,
+) -> bool:
+    """
+    Шаг 6 (последняя инстанция): Ищет и скачивает трек с mp3party.net.
+    Парсит HTML поиска, фильтрует по названию и длительности,
+    скачивает mp3 напрямую.
+    Возвращает True если файл успешно сохранен, иначе False.
+    """
+    query = f"{artist} {title}"
+    search_url = f"https://mp3party.net/search?q={query.replace(' ', '+')}"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/125.0.0.0 Safari/537.36"
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+
+    spotify_title_lower = title.lower()
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            # ── 1. Загружаем страницу поиска ──
+            print(f"🌐 [mp3party] Поиск: {search_url}")
+            async with session.get(search_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status != 200:
+                    print(f"[mp3party] ❌ HTTP {resp.status}")
+                    return False
+                html = await resp.text()
+
+            soup = BeautifulSoup(html, "html.parser")
+
+            # ── 2. Ищем все ссылки на треки ──
+            track_links = soup.select("a.track__title")
+            if not track_links:
+                # Альтернативный селектор
+                track_links = soup.select("a[href^='/music/']")
+
+            if not track_links:
+                print("[mp3party] ❌ Треки не найдены на странице")
+                return False
+
+            print(f"[mp3party] Найдено {len(track_links)} результатов")
+
+            # ── 3. Перебираем кандидатов ──
+            for link in track_links[:5]:  # Проверяем топ-5
+                link_text = link.get_text(strip=True)
+                link_href = link.get("href", "")
+
+                # Извлекаем track_id из href (например /music/11181539)
+                match = re.search(r"/music/(\d+)", link_href)
+                if not match:
+                    continue
+                track_id = match.group(1)
+
+                # ── Фильтр: слова-паразиты ──
+                link_text_lower = link_text.lower()
+                bad_found = False
+                for word in bad_words:
+                    if word in link_text_lower and word not in spotify_title_lower:
+                        print(f"[mp3party] ❌ Отклонено ('{word}'): {link_text}")
+                        bad_found = True
+                        break
+                if bad_found:
+                    continue
+
+                # ── Фильтр: схожесть названия (>50%) ──
+                expected = f"{artist} {title}".lower()
+                sim = difflib.SequenceMatcher(None, link_text_lower, expected).ratio()
+                if sim < 0.5:
+                    print(f"[mp3party] ❌ Низкая схожесть ({sim:.2f}): {link_text}")
+                    continue
+
+                # ── Фильтр: длительность ──
+                # Ищем длительность в соседних элементах
+                parent = link.find_parent()
+                dur_text = ""
+                if parent:
+                    # Ищем span с длительностью в родительском контейнере
+                    dur_span = parent.find("span", class_="track__duration")
+                    if dur_span:
+                        dur_text = dur_span.get_text(strip=True)
+                    else:
+                        # Ищем паттерн MM:SS в тексте родителя
+                        dur_match = re.search(r"(\d{1,2}:\d{2})", parent.get_text())
+                        if dur_match:
+                            dur_text = dur_match.group(1)
+
+                if dur_text and target_duration > 0:
+                    track_dur = _parse_duration_str(dur_text)
+                    if track_dur > 0 and abs(track_dur - target_duration) > 10:
+                        print(f"[mp3party] ❌ Длительность не совпадает: {dur_text} ({track_dur}с) vs {target_duration:.0f}с | {link_text}")
+                        continue
+
+                print(f"[mp3party] ✅ Кандидат прошёл фильтры: {link_text} (ID: {track_id})")
+
+                # ── 4. Скачиваем mp3 напрямую ──
+                download_url = f"https://dl2.mp3party.net/download/{track_id}"
+                print(f"[mp3party] ⬇️  Скачиваю: {download_url}")
+
+                async with session.get(download_url, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as mp3_resp:
+                    if mp3_resp.status != 200:
+                        # Попробуем альтернативный домен
+                        alt_url = f"https://dl.mp3party.net/download/{track_id}"
+                        async with session.get(alt_url, headers=headers, timeout=aiohttp.ClientTimeout(total=60)) as alt_resp:
+                            if alt_resp.status != 200:
+                                print(f"[mp3party] ❌ HTTP {mp3_resp.status}/{alt_resp.status} при скачивании")
+                                continue
+                            data = await alt_resp.read()
+                    else:
+                        data = await mp3_resp.read()
+
+                # Проверяем размер (>50KB)
+                if len(data) < 50000:
+                    print(f"[mp3party] ❌ Файл слишком маленький ({len(data)} байт)")
+                    continue
+
+                # Сохраняем
+                with open(output_path, "wb") as f:
+                    f.write(data)
+
+                print(f"[mp3party] ✅ Скачан: {output_path.name} ({len(data) // 1024} KB)")
+                return True
+
+            print("[mp3party] ❌ Ни один кандидат не прошёл фильтры")
+            return False
+
+    except Exception as e:
+        print(f"[mp3party] ❌ Ошибка: {e}")
+        return False
 
 
 async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int):
@@ -184,6 +343,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
     artist = track["artist"]
     album = track["album"]
     cover_url = track["cover_url"]
+    isrc = track.get("isrc")
 
     safe_name = sanitize_filename(f"{artist} - {title}")
     output_path = DOWNLOADS_DIR / f"{safe_name}.mp3"
@@ -213,19 +373,23 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         # Переводим миллисекунды Spotify в секунды для фильтра длительности
         target_duration = track.get("duration_ms", 0) / 1000
 
-        # ═══ Поисковые запросы: 5 результатов, чтобы yt-dlp перебирал кандидатов ═══
-        # (ytmsearch не поддерживается — используем только ytsearch5)
-        search_queries = [
-            f"ytsearch5:{clean_artist} - {clean_title} Topic",          # 1. Topic-каналы = официальные аудио YouTube Music
-            f"ytsearch5:{clean_artist} - {clean_title} official audio",  # 2. Официальное аудио
-            f"ytsearch5:{clean_artist} - {clean_title}",                # 3. Общий поиск (топ-5)
-        ]
+        # ═══ Поисковые запросы (цепочка по ТЗ) ═══
+        search_plan = []
+        if isrc:
+            # Шаг 1: Точный поиск по ISRC (качаем без строгих фильтров времени и названий)
+            search_plan.append((f"ytsearch1:\"{isrc}\"", False))
+            
+        search_plan.extend([
+            (f"ytmsearch3:{clean_artist} - {clean_title}", True),               # Шаг 2: YouTube Music
+            (f"scsearch3:{clean_artist} - {clean_title}", True),                # Шаг 3: SoundCloud
+            (f"ytsearch3:{clean_artist} - {clean_title} official audio", True), # Шаг 4: Официальное аудио
+        ])
 
         # Бронебойный блэклист: ВСЕ вариации ремиксов, замедлений и ускорений
         bad_words = [
             "slowed", "reverb",
             "sped up", "spedup", "speed up", "speedup",
-            "remix", "mashup", "8d", "tiktok",
+            "remix", "mashup", "tiktok", "8d",
             "bass boosted", "instrumental", "karaoke",
         ]
 
@@ -241,13 +405,12 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     last_progress["value"] = pct
 
         # ═══ Бронебойный match_filter с логированием ═══
-        def match_filter(info_dict):
+        def match_filter_strict(info_dict):
             """
-            Фильтрует видео по двум критериям:
-            1. Название: отклоняет slowed/reverb/remix/sped up и т.д.,
-               если оригинал Spotify НЕ содержит этих слов.
-            2. Длительность: допуск ±8 секунд от Spotify-трека.
-            Логирует каждое решение в консоль.
+            Фильтрует видео по трем критериям:
+            1. Название: отклоняет slowed/reverb/remix и т.д.
+            2. Схожесть > 60% или содержит название/артиста.
+            3. Длительность: допуск ±8 секунд от Spotify-трека.
             """
             yt_title_raw = info_dict.get("title") or "Unknown"
             yt_title = yt_title_raw.lower()
@@ -261,7 +424,23 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
                     return msg
 
-            # ── Проверка 2: Длительность (±8 секунд) ──
+            # ── Проверка 2: Схожесть названия ──
+            clean_a_lower = clean_artist.lower()
+            clean_t_lower = clean_title.lower()
+            
+            has_artist = clean_a_lower in yt_title
+            has_title = clean_t_lower in yt_title
+            
+            sim_full = difflib.SequenceMatcher(None, yt_title, f"{clean_a_lower} {clean_t_lower}").ratio()
+            sim_title = difflib.SequenceMatcher(None, yt_title, clean_t_lower).ratio()
+            max_sim = max(sim_full, sim_title)
+
+            if not (has_artist or has_title) and max_sim < 0.6:
+                msg = f"Отклонено: низкая схожесть ({max_sim:.2f})"
+                print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
+                return msg
+
+            # ── Проверка 3: Длительность (±8 секунд) ──
             if target_duration > 0 and yt_duration:
                 diff = abs(yt_duration - target_duration)
                 if diff > 8:
@@ -274,62 +453,45 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             print(f"[Фильтр] ✅ Принято: '{yt_title_raw}' ({dur_str})")
             return None
 
-        # ═══ Основные настройки yt-dlp (со строгим фильтром) ═══
-        ydl_opts = {
-            "format": "bestaudio/best",
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "320",
-            }],
-            "outtmpl": str(DOWNLOADS_DIR / f"{safe_name}.%(ext)s"),
-            "quiet": True,
-            "no_warnings": True,
-            "progress_hooks": [progress_hook],
-            "match_filter": match_filter,  # Строгий фильтр
-            "noplaylist": True,
-        }
+        # ═══ Основные настройки yt-dlp ═══
+        def get_ydl_opts(use_strict):
+            opts = {
+                "format": "bestaudio/best",
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "320",
+                }],
+                "outtmpl": str(DOWNLOADS_DIR / f"{safe_name}.%(ext)s"),
+                "quiet": True,
+                "no_warnings": True,
+                "progress_hooks": [progress_hook],
+                "noplaylist": True,
+            }
+            if use_strict:
+                opts["match_filter"] = match_filter_strict
+            if COOKIES_FILE.exists():
+                opts["cookiefile"] = str(COOKIES_FILE)
+            return opts
 
-        # ═══ Запасные настройки БЕЗ фильтра (парашют для редких треков) ═══
-        ydl_opts_fallback = {
-            "format": "bestaudio/best",
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "320",
-            }],
-            "outtmpl": str(DOWNLOADS_DIR / f"{safe_name}.%(ext)s"),
-            "quiet": True,
-            "no_warnings": True,
-            "progress_hooks": [progress_hook],
-            "noplaylist": True,
-            # ⚠️ match_filter отсутствует — скачаем первый попавшийся результат
-        }
-
-        # Если есть cookies.txt — подключаем к обоим наборам настроек
         if COOKIES_FILE.exists():
-            ydl_opts["cookiefile"] = str(COOKIES_FILE)
-            ydl_opts_fallback["cookiefile"] = str(COOKIES_FILE)
             print(f"🍪 Используем куки из {COOKIES_FILE}")
         else:
             print("⚠️  Файл cookies.txt не найден, пробуем скачать анонимно")
 
-        # Скачивание выполняем в отдельном потоке, чтобы не блокировать event loop
+        # Скачивание выполняем в отдельном потоке
         loop = asyncio.get_event_loop()
 
         def do_download():
-            """
-            Многоуровневый поиск трека:
-            Этап 1: Перебираем 3 поисковых запроса × 5 результатов каждый (со строгим фильтром).
-            Этап 2: Если всё отбраковано — один последний запрос БЕЗ фильтра (парашют).
-            """
             last_err = None
 
-            # ═══ ЭТАП 1: Строгий поиск (топ-5 с фильтром) ═══
-            for query in search_queries:
+            # ═══ ЭТАП 1: Поиск по плану ═══
+            for query, use_strict in search_plan:
                 try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        print(f"🔍 Поиск (строгий): {query}")
+                    opts = get_ydl_opts(use_strict)
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        strict_str = "Строгий" if use_strict else "Безусловный (ISRC)"
+                        print(f"🔍 Поиск ({strict_str}): {query}")
                         info = ydl.extract_info(query, download=True)
 
                         if not info:
@@ -339,12 +501,11 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                         if not entries or not entries[0]:
                             raise RuntimeError(f"Все результаты отбракованы фильтром: {query}")
 
-                    # Проверяем файл: существует и весит > 50КБ
                     if output_path.exists():
                         if output_path.stat().st_size < 50000:
                             output_path.unlink(missing_ok=True)
                             raise RuntimeError("Скачанный файл пустой или поврежден (< 50KB)")
-
+                        
                         print(f"✅ Скачан: {output_path.name}")
                         return  # Успешно!
                     else:
@@ -355,7 +516,6 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                 except Exception as e:
                     print(f"⚠️  Запрос '{query}' не сработал: {e}")
                     last_err = e
-                    # Удаляем возможные обрезки перед следующей попыткой
                     if output_path.exists():
                         output_path.unlink(missing_ok=True)
                     continue
@@ -364,7 +524,8 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             fallback_query = f"ytsearch1:{clean_artist} {clean_title}"
             try:
                 print(f"🪂 Парашют (без фильтра): {fallback_query}")
-                with yt_dlp.YoutubeDL(ydl_opts_fallback) as ydl:
+                opts_fallback = get_ydl_opts(use_strict=False)
+                with yt_dlp.YoutubeDL(opts_fallback) as ydl:
                     info = ydl.extract_info(fallback_query, download=True)
 
                     if not info:
@@ -384,11 +545,8 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                 print(f"❌ Парашют тоже не сработал: {e_fb}")
                 last_err = e_fb
 
-            # Всё провалилось — бросаем финальную ошибку
-            raise RuntimeError(
-                f"Не удалось скачать трек '{title} - {artist}' ни по одному запросу. "
-                f"Последняя ошибка: {last_err}"
-            )
+            # Возвращаем ошибку вместо raise — дадим шанс mp3party
+            return last_err
 
         await send_status("downloading", 0)
 
@@ -399,10 +557,29 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             await asyncio.sleep(0.5)
             await send_status("downloading", last_progress["value"])
 
-        # Ожидаем завершения и проверяем на ошибки
-        await download_task
+        # Ожидаем завершения — do_download возвращает None (успех) или Exception
+        ydl_result = await download_task
 
-        # Проверяем, что файл создан
+        # ═══ ЭТАП 3 (Шаг 6): mp3party.net — последняя инстанция ═══
+        if not output_path.exists():
+            print(f"🌐 Все yt-dlp запросы провалились. Пробуем mp3party.net...")
+            await send_status("searching", 0)
+
+            mp3party_ok = await fallback_download_mp3party(
+                artist=artist,
+                title=title,
+                output_path=output_path,
+                target_duration=target_duration,
+                bad_words=bad_words,
+            )
+
+            if not mp3party_ok:
+                raise RuntimeError(
+                    f"Не удалось скачать трек '{title} - {artist}' ни по одному запросу "
+                    f"(включая mp3party.net). Последняя ошибка yt-dlp: {ydl_result}"
+                )
+
+        # Финальная проверка
         if not output_path.exists():
             raise FileNotFoundError(f"Файл не был создан: {output_path}")
 
