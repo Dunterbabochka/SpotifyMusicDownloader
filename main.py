@@ -9,6 +9,7 @@ import asyncio
 import io
 import os
 import re
+import random
 import zipfile
 import traceback
 from pathlib import Path
@@ -378,9 +379,19 @@ async def ws_download(websocket: WebSocket):
             await websocket.close()
             return
 
-        # Скачиваем треки последовательно (чтобы не перегружать YouTube)
-        for i, track in enumerate(tracks):
-            await download_track(track, websocket, i)
+        # Ограничиваем количество одновременных загрузок (до 3)
+        semaphore = asyncio.Semaphore(3)
+
+        async def worker(track_data, i):
+            async with semaphore:
+                # Случайная задержка перед загрузкой (имитация реального пользователя)
+                delay = random.uniform(1, 3)
+                await asyncio.sleep(delay)
+                await download_track(track_data, websocket, i)
+
+        # Запускаем все задачи параллельно
+        tasks = [worker(track, i) for i, track in enumerate(tracks)]
+        await asyncio.gather(*tasks)
 
         # Сигнал о завершении всех скачиваний
         await websocket.send_json({"status": "all_done", "total": len(tracks)})
