@@ -307,14 +307,44 @@ async def fallback_download_mp3party(
                 print(f"[mp3party] ✅ Кандидат прошёл фильтры: {link_text} (ID: {track_id})")
 
                 # ── 4. Скачиваем mp3 ──
-                # Сначала пробуем /online/ URL (стриминг, работает без сессии)
-                online_url = f"https://dl2.mp3party.net/online/{track_id}.mp3"
-                download_url = f"https://dl2.mp3party.net/download/{track_id}"
+                # Шаг 4.1: Заходим на страницу трека, чтобы инициализировать сессию (mp3party_sess)
+                track_url = f"https://mp3party.net/music/{track_id}"
+                try:
+                    async with session.get(track_url, headers=headers, timeout=15) as _:
+                        pass
+                except Exception as e:
+                    print(f"[mp3party] ⚠️ Ошибка при загрузке страницы трека: {e}")
+
+                # Шаг 4.2: Запрашиваем актуальные ссылки через их внутреннее API
+                api_url = "https://mp3party.net/song_permissions/"
+                api_headers = {**headers, "Referer": track_url, "X-Requested-With": "XMLHttpRequest"}
                 
-                dl_headers = {**headers, "Referer": f"https://mp3party.net/music/{track_id}"}
+                urls_to_try = [
+                    f"https://dl2.mp3party.net/online/{track_id}.mp3",
+                    f"https://dl2.mp3party.net/download/{track_id}"
+                ]
+                
+                try:
+                    async with session.post(api_url, headers=api_headers, json={"ids": [track_id]}, timeout=15) as api_resp:
+                        if api_resp.status == 200:
+                            api_data = await api_resp.json()
+                            if isinstance(api_data, dict):
+                                cdn_play = api_data.get("cdn_play_url")
+                                cdn_dl = api_data.get("cdn_download_url")
+                                # Добавляем динамические ссылки в начало списка, если они есть
+                                if cdn_play: urls_to_try.insert(0, cdn_play)
+                                if cdn_dl: urls_to_try.append(cdn_dl)
+                except Exception as e:
+                    print(f"[mp3party] ⚠️ Ошибка API song_permissions: {e}")
+
+                # Убираем дубликаты, сохраняя порядок
+                urls_to_try = list(dict.fromkeys(urls_to_try))
+
+                # Для самого скачивания сервер требует строгий Referer
+                dl_headers = {**headers, "Referer": "https://mp3party.net/"}
                 
                 data = None
-                for url in [online_url, download_url]:
+                for url in urls_to_try:
                     try:
                         print(f"[mp3party] ⬇️  Пробую: {url}")
                         async with session.get(url, headers=dl_headers, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True) as mp3_resp:
