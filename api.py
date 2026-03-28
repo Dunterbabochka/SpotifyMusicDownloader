@@ -49,7 +49,7 @@ async def api_fetch_playlist(req: PlaylistRequest):
     }
 
 
-@app.get("/api/download_file/{filename}")
+@app.get("/api/download_file/{filename:path}")
 async def api_download_file(filename: str):
     """Отдаёт скачанный mp3-файл."""
     file_path = config.DOWNLOADS_DIR / filename
@@ -101,6 +101,7 @@ async def ws_download(websocket: WebSocket):
         data = await websocket.receive_json()
         tracks = data.get("tracks", [])
         services = data.get("services", ["yt", "sc", "mp3party"])
+        use_parachute = data.get("use_parachute", True)
 
         if not tracks:
             await websocket.send_json({"error": "Список треков пуст."})
@@ -113,7 +114,7 @@ async def ws_download(websocket: WebSocket):
             async with semaphore:
                 delay = random.uniform(1, 3)
                 await asyncio.sleep(delay)
-                await download_track(track_data, websocket, i, services)
+                await download_track(track_data, websocket, i, services, use_parachute)
 
         tasks = [worker(track, i) for i, track in enumerate(tracks)]
         await asyncio.gather(*tasks)

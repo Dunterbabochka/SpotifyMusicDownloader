@@ -19,7 +19,7 @@ from utils import sanitize_filename, sanitize_search_query
 from mp3party import fallback_download_mp3party
 
 
-async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int, services: list):
+async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int, services: list, use_parachute: bool = False):
     """
     Скачивает один трек с YouTube через yt-dlp,
     прописывает ID3-теги и обложку из Spotify.
@@ -35,7 +35,9 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
     safe_name = sanitize_filename(f"{artist} - {title}")
     output_path = config.DOWNLOADS_DIR / f"{safe_name}.mp3"
 
-    async def send_status(status: str, progress: float = 0, error: str = ""):
+    is_parachute_used = False
+
+    async def send_status(status: str, progress: float = 0, error: str = "", is_parachute: bool = False):
         """Отправляет JSON-статус по WebSocket."""
         try:
             await websocket.send_json({
@@ -43,8 +45,9 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                 "index": index,
                 "status": status,
                 "progress": progress,
-                "filename": f"{safe_name}.mp3",
+                "filename": f"парашут/{safe_name}.mp3" if is_parachute else f"{safe_name}.mp3",
                 "error": error,
+                "is_parachute": is_parachute,
             })
         except Exception:
             pass
@@ -129,7 +132,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             print(f"[Фильтр] ✅ Принято: '{yt_title_raw}' ({dur_str})")
             return None
 
-        def get_ydl_opts(use_strict):
+        def get_ydl_opts(use_strict, custom_outtmpl=None):
             opts = {
                 "format": "bestaudio/best",
                 "postprocessors": [{
@@ -137,7 +140,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     "preferredcodec": "mp3",
                     "preferredquality": "320",
                 }],
-                "outtmpl": str(config.DOWNLOADS_DIR / f"{safe_name}.%(ext)s"),
+                "outtmpl": custom_outtmpl or str(config.DOWNLOADS_DIR / f"{safe_name}.%(ext)s"),
                 "quiet": True,
                 "no_warnings": True,
                 "progress_hooks": [progress_hook],
@@ -194,7 +197,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                 fallback_query_sc = f"scsearch1:{clean_title}"
                 try:
                     print(f"🪂 Парашют SC (без фильтра): {fallback_query_sc}")
-                    opts_fallback = get_ydl_opts(use_strict=False)
+                    opts_fallback = get_ydl_opts(use_strict=False, custom_outtmpl=str(output_path.with_suffix(".%(ext)s")))
                     with yt_dlp.YoutubeDL(opts_fallback) as ydl:
                         info = ydl.extract_info(fallback_query_sc, download=True)
                         if not info:
@@ -215,7 +218,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                 fallback_query = f"ytsearch1:{clean_artist} {clean_title}"
                 try:
                     print(f"🪂 Парашют YT (без фильтра): {fallback_query}")
-                    opts_fallback = get_ydl_opts(use_strict=False)
+                    opts_fallback = get_ydl_opts(use_strict=False, custom_outtmpl=str(output_path.with_suffix(".%(ext)s")))
                     with yt_dlp.YoutubeDL(opts_fallback) as ydl:
                         info = ydl.extract_info(fallback_query, download=True)
                         if not info:
@@ -269,11 +272,19 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
 
         # ─── Этап 4: Слепые парашюты (если предыдущие этапы не помогли) ─────
         if not output_path.exists():
-            parachute_task = loop.run_in_executor(None, do_parachutes)
-            while not parachute_task.done():
-                await asyncio.sleep(0.5)
-                await send_status("downloading", last_progress["value"])
-            ydl_result = await parachute_task
+            if use_parachute:
+                parachute_dir = config.DOWNLOADS_DIR / "парашут"
+                parachute_dir.mkdir(exist_ok=True, parents=True)
+                output_path = parachute_dir / f"{safe_name}.mp3"
+                is_parachute_used = True
+
+                parachute_task = loop.run_in_executor(None, do_parachutes)
+                while not parachute_task.done():
+                    await asyncio.sleep(0.5)
+                    await send_status("downloading", last_progress["value"])
+                ydl_result = await parachute_task
+            else:
+                ydl_result = "Трек не найден (парашюты отключены)"
 
         # ─── Этап 4: Финал ──────────────────────────────────────────────────
         if not output_path.exists():
@@ -283,7 +294,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             )
 
         # 2. Тегирование — запись метаданных ID3
-        await send_status("tagging", 100)
+        await send_status("tagging", 100, is_parachute=is_parachute_used)
 
         try:
             audio = MP3(str(output_path), ID3=ID3)
@@ -310,7 +321,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                 pass
 
         audio.save()
-        await send_status("done", 100)
+        await send_status("done", 100, is_parachute=is_parachute_used)
 
     except Exception as e:
         error_msg = str(e)

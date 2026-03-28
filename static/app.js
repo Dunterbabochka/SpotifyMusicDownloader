@@ -173,6 +173,8 @@ function startDownload() {
     const totalTracks = selectedTracks.length;
 
     const selectedServices = Array.from(document.querySelectorAll('.service-cb:checked')).map(cb => cb.value);
+    const cbParachute = document.getElementById('cb-parachute');
+    const parachuteChecked = cbParachute ? cbParachute.checked : false;
 
     // WebSocket подключение
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -180,7 +182,7 @@ function startDownload() {
 
     ws.onopen = () => {
         // Отправляем список треков
-        ws.send(JSON.stringify({ tracks: selectedTracks, services: selectedServices }));
+        ws.send(JSON.stringify({ tracks: selectedTracks, services: selectedServices, use_parachute: parachuteChecked }));
     };
 
     ws.onmessage = (event) => {
@@ -203,7 +205,7 @@ function startDownload() {
         const trackId = msg.track_id;
         if (!trackId) return;
 
-        updateTrackStatus(trackId, msg.status, msg.progress, msg.error, msg.filename);
+        updateTrackStatus(trackId, msg.status, msg.progress, msg.error, msg.filename, msg.is_parachute);
 
         // Обновляем глобальный прогресс
         if (msg.status === 'done' || msg.status === 'error') {
@@ -213,7 +215,7 @@ function startDownload() {
             $progressText.textContent = `${completed} / ${totalTracks}`;
 
             if (msg.status === 'done' && msg.filename) {
-                downloadedFiles[trackId] = msg.filename;
+                downloadedFiles[trackId] = { filename: msg.filename, is_parachute: msg.is_parachute };
             }
         }
     };
@@ -240,7 +242,7 @@ function onAllDone(totalTracks) {
 
 // ─── Обновление UI статуса трека ───────────────────────────────────────────
 
-function updateTrackStatus(trackId, status, progress, error, filename) {
+function updateTrackStatus(trackId, status, progress, error, filename, is_parachute) {
     const $status = document.getElementById(`status-${trackId}`);
     const $progressContainer = document.getElementById(`progress-container-${trackId}`);
     const $progressBar = document.getElementById(`progress-bar-${trackId}`);
@@ -268,11 +270,13 @@ function updateTrackStatus(trackId, status, progress, error, filename) {
             break;
 
         case 'done':
-            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ Готово</span>`;
+            const parachuteIcon = is_parachute ? ' <span title="Скачан \'парашут\'">🪂</span>' : '';
+            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ Готово${parachuteIcon}</span>`;
             $progressBar.style.width = '100%';
             if (filename) {
+                const encodedFilename = filename.split('/').map(encodeURIComponent).join('/');
                 $downloadBtn.innerHTML = `
-                    <a href="/api/download_file/${encodeURIComponent(filename)}" download
+                    <a href="/api/download_file/${encodedFilename}" download
                        class="text-spotify-light hover:text-white transition" title="Скачать файл">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round"
