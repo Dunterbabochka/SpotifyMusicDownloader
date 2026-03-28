@@ -1,19 +1,22 @@
 <div align="center">
 
-  <!-- Логотипы (Умная адаптация под темную/светлую тему) -->
-  <img src="https://upload.wikimedia.org/wikipedia/commons/1/19/Spotify_logo_without_text.svg" width="60" alt="Spotify Logo">
+  <!-- Логотипы (Используем надежный источник SimpleIcons) -->
+  <img src="https://cdn.simpleicons.org/spotify/1ED760" width="60" alt="Spotify Logo">
   &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://github.githubassets.com/images/modules/logos_page/GitHub-Mark-Light.png">
-    <source media="(prefers-color-scheme: light)" srcset="https://github.githubassets.com/images/modules/logos_page/GitHub-Mark.png">
-    <img src="https://github.githubassets.com/images/modules/logos_page/GitHub-Mark-Light.png" width="60" alt="GitHub Logo">
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.simpleicons.org/github/white">
+    <source media="(prefers-color-scheme: light)" srcset="https://cdn.simpleicons.org/github/black">
+    <img src="https://cdn.simpleicons.org/github/white" width="60" alt="GitHub Logo">
   </picture>
 
-  <!-- Заголовок (убраны лишние отступы) -->
+  <!-- Заголовок -->
   <h1>🎶 Spotify Web Downloader</h1>
 
   <!-- Описание -->
   <p><b>Лёгкий способ бесплатно скачать музыку со Spotify!</b> 🎧✨</p>
+
+  <!-- Плашка с версией (Чтобы изменить, поменяй v2.0.0 в ссылке ниже) -->
+  <img src="https://img.shields.io/badge/Версия-v2.0.0-1ED760?style=flat-square" alt="Version">
 
 </div>
 
@@ -36,4 +39,17 @@
 
 ---
 
-<!-- Дальше пойдет твой обычный текст -->
+## Функции
+
+- Установка плейлиста 100- песен
+- Установка отдельной песни или альбома
+
+- Выбор сервиса для установки
+
+## Сервисы для поиска песен
+- MP3Party.com
+- SoundCloud
+- Youtube Music
+## Feedback
+
+Если у вас возникли проблемы - напишите мне в Discord @dunter04ek
