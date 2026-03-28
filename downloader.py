@@ -56,22 +56,25 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         clean_artist = sanitize_search_query(artist)
         target_duration = track.get("duration_ms", 0) / 1000
 
-        # ═══ Поисковые запросы (цепочка) ═══
-        search_plan = []
+        # ═══ Поисковые запросы (цепочка - Часть 1: YouTube) ═══
+        search_plan_yt = []
         if isrc and "yt" in services:
-            search_plan.append((f'ytsearch1:"{isrc}"', False))
+            search_plan_yt.append((f'ytsearch1:"{isrc}"', False))
         if "yt" in services:
-            search_plan.append((f"ytmsearch3:{clean_artist} - {clean_title}", True))
+            search_plan_yt.append((f"ytsearch3:{clean_artist} - {clean_title} topic", True))
+            search_plan_yt.append((f"ytsearch3:{clean_artist} - {clean_title} official audio", True))
+
+        # ═══ Поисковые запросы (цепочка - Часть 2: SoundCloud) ═══
+        search_plan_sc = []
         if "sc" in services:
-            search_plan.append((f"scsearch5:{clean_artist} - {clean_title}", True))
-        if "yt" in services:
-            search_plan.append((f"ytsearch3:{clean_artist} - {clean_title} official audio", True))
+            search_plan_sc.append((f"scsearch5:{clean_artist} - {clean_title}", True))
 
         bad_words = [
             "slowed", "reverb",
             "sped up", "spedup", "speed up", "speedup",
             "remix", "mashup", "tiktok", "8d",
             "bass boosted", "instrumental", "karaoke",
+            "type beat", "remake", "tutorial", "how", "was made", "vocals",
         ]
 
         last_progress = {"value": 0}
@@ -102,7 +105,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
                     return msg
 
-            clean_a_lower = clean_artist.lower()
+            clean_a_lower = clean_artist.split(',')[0].strip().lower()
             clean_t_lower = clean_title.lower()
             has_artist = clean_a_lower in yt_title
             has_title = clean_t_lower in yt_title
@@ -110,7 +113,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             sim_title = difflib.SequenceMatcher(None, yt_title, clean_t_lower).ratio()
             max_sim = max(sim_full, sim_title)
 
-            if not (has_artist or has_title) and max_sim < 0.6:
+            if not (has_artist and has_title) and max_sim < 0.6:
                 msg = f"Отклонено: низкая схожесть ({max_sim:.2f})"
                 print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
                 return msg
@@ -153,10 +156,10 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
 
         loop = asyncio.get_event_loop()
 
-        def do_strict_search():
-            """Этап 1: Поиск по плану со строгими фильтрами."""
+        def do_strict_search(plan):
+            """Выполнение строгого поиска по заданному плану."""
             last_err = None
-            for query, use_strict in search_plan:
+            for query, use_strict in plan:
                 try:
                     opts = get_ydl_opts(use_strict)
                     with yt_dlp.YoutubeDL(opts) as ydl:
@@ -233,16 +236,9 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
 
         await send_status("downloading", 0)
 
-        # ─── Этап 1: Строгий поиск ───────────────────────────────────────────
-        strict_task = loop.run_in_executor(None, do_strict_search)
-        while not strict_task.done():
-            await asyncio.sleep(0.5)
-            await send_status("downloading", last_progress["value"])
-        ydl_result = await strict_task
-
-        # ─── Этап 2: mp3party (ДО слепых парашютов) ─────────────────────────
+        # ─── Этап 1: mp3party (Высший приоритет) ────────────────────────────
         if not output_path.exists() and "mp3party" in services:
-            print("🌐 Строгий поиск не нашёл трек. Пробуем mp3party.net...")
+            print("🌐 Пытаемся сначала найти оригинал на mp3party.net...")
             await send_status("searching", 0)
             mp3party_ok = await fallback_download_mp3party(
                 artist=artist,
@@ -252,9 +248,26 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                 bad_words=bad_words,
             )
             if mp3party_ok:
-                print("✅ MP3Party нашёл трек, пропускаем парашюты.")
+                print("✅ MP3Party нашёл трек, пропускаем YouTube, SoundCloud и парашюты.")
 
-        # ─── Этап 3: Слепые парашюты (если mp3party тоже не помог) ──────────
+        # ─── Этап 2: Строгий поиск YouTube ──────────────────────────────────
+        if not output_path.exists() and search_plan_yt:
+            strict_task_yt = loop.run_in_executor(None, do_strict_search, search_plan_yt)
+            while not strict_task_yt.done():
+                await asyncio.sleep(0.5)
+                await send_status("downloading", last_progress["value"])
+            ydl_result = await strict_task_yt
+                
+        # ─── Этап 3: Строгий поиск SoundCloud ───────────────────────────────
+        if not output_path.exists() and search_plan_sc:
+            print("🌐 Возвращаемся к поиску SoundCloud...")
+            strict_task_sc = loop.run_in_executor(None, do_strict_search, search_plan_sc)
+            while not strict_task_sc.done():
+                await asyncio.sleep(0.5)
+                await send_status("downloading", last_progress["value"])
+            ydl_result = await strict_task_sc
+
+        # ─── Этап 4: Слепые парашюты (если предыдущие этапы не помогли) ─────
         if not output_path.exists():
             parachute_task = loop.run_in_executor(None, do_parachutes)
             while not parachute_task.done():

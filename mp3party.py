@@ -70,8 +70,12 @@ async def fallback_download_mp3party(
     скачивает mp3 напрямую.
     Возвращает True если файл успешно сохранён, иначе False.
     """
-    query = f"{artist} - {title}"
-    search_url = f"https://mp3party.net/search?q={query.replace(' ', '+')}"
+    # Используем только первого исполнителя для поиска, чтобы повысить релевантность
+    primary_artist = artist.split(',')[0].split('&')[0].strip()
+    query = f"{primary_artist} {title}"
+    
+    import urllib.parse
+    search_url = f"https://mp3party.net/search?q={urllib.parse.quote_plus(query)}"
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -127,10 +131,16 @@ async def fallback_download_mp3party(
                 if bad_found:
                     continue
 
-                # Фильтр: схожесть названия (>50%)
+                # Фильтр: схожесть названия (>50% или содержит основные слова)
                 expected = f"{artist} {title}".lower()
                 sim = difflib.SequenceMatcher(None, link_text_lower, expected).ratio()
-                if sim < 0.5:
+                
+                primary_artist_lower = primary_artist.lower()
+                clean_title = re.sub(r'\(.*?\)|\[.*?\]', '', title).strip().lower()
+                
+                is_substring_match = (primary_artist_lower in link_text_lower) and (clean_title in link_text_lower)
+                
+                if (not is_substring_match) and (sim < 0.5):
                     print(f"[mp3party] ❌ Низкая схожесть ({sim:.2f}): {link_text}")
                     continue
 
