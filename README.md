@@ -17,7 +17,7 @@
 
   <!-- Плашка с версией (Чтобы изменить, поменяй v2.0.0 в ссылке ниже) -->
   <img src="https://img.shields.io/badge/Версия-v2.0.0-1ED760?style=flat-square" alt="Version">
-
+    
 </div>
 
 <br>
@@ -34,7 +34,7 @@
   Код написан в среде <b>Antigravity</b> с использованием ИИ-ассистентов:<br><br>
   <img src="https://img.shields.io/badge/Gemini%203.1-8E75B2?style=flat-square&logo=googlegemini&logoColor=white" alt="Gemini">
   &nbsp;
-  <img src="https://img.shields.io/badge/Claude%20Opus-D97757?style=flat-square&logo=anthropic&logoColor=white" alt="Claude Opus">
+  <img src="https://img.shields.io/badge/Claude%20Opus%204.6-D97757?style=flat-square&logo=anthropic&logoColor=white" alt="Claude Opus">
 </p>
 
 ---
@@ -50,6 +50,34 @@
 - MP3Party.com
 - SoundCloud
 - Youtube Music
+
+## Запуск
+
+Клонируйте репозиторий
+
+```bash
+  git clone [link]
+```
+
+Передийте в папку с проектом
+
+```bash
+  cd my-project
+```
+
+
+Установите зависимости
+
+```bash
+  pip install -r requirements.txt
+```
+
+Запустите сервер от имени администратора
+
+```bash
+  python main.py
+```
+
 ## Feedback
 
 Если у вас возникли проблемы - напишите мне в Discord @dunter04ek
