@@ -42,11 +42,13 @@ async function analyzePlaylist() {
     hideError();
     setLoading(true);
 
+    const fetchMode = document.getElementById('fetch-mode') ? document.getElementById('fetch-mode').value : 'combo';
+
     try {
         const response = await fetch('/api/fetch_playlist', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url }),
+            body: JSON.stringify({ url: url, fetch_mode: fetchMode }),
         });
 
         if (!response.ok) {

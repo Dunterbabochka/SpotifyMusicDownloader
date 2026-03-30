@@ -16,6 +16,7 @@ from pydantic import BaseModel
 from config import app
 import config
 from spotify_utils import fetch_playlist_tracks
+from chosic_scraper import fetch_playlist_tracks_chosic
 from downloader import download_track
 
 
@@ -23,6 +24,7 @@ from downloader import download_track
 
 class PlaylistRequest(BaseModel):
     url: str
+    fetch_mode: str = "combo"
 
 
 class TrackInfo(BaseModel):
@@ -39,7 +41,19 @@ class TrackInfo(BaseModel):
 @app.post("/api/fetch_playlist")
 async def api_fetch_playlist(req: PlaylistRequest):
     """Анализирует плейлист Spotify и возвращает список треков."""
-    playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks(req.url)
+    if req.fetch_mode == "spotifyscraper":
+        playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks(req.url)
+    elif req.fetch_mode == "chosic":
+        playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks_chosic(req.url)
+    else:  # "combo"
+        try:
+            # Получаем метаданные (название, обложка) быстрым клиентом
+            playlist_name, playlist_image, playlist_owner, _ = fetch_playlist_tracks(req.url)
+        except Exception:
+            playlist_name, playlist_image, playlist_owner = "Spotify Playlist", "", "Unknown"
+            
+        # Получаем полный список треков через Chosic
+        _, _, _, tracks = fetch_playlist_tracks_chosic(req.url)
     return {
         "playlist_name": playlist_name,
         "playlist_image": playlist_image,

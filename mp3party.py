@@ -72,7 +72,13 @@ async def fallback_download_mp3party(
     """
     # Используем только первого исполнителя для поиска, чтобы повысить релевантность
     primary_artist = artist.split(',')[0].split('&')[0].strip()
-    query = f"{primary_artist} {title}"
+    
+    import unicodedata
+    # Очищаем название от диакритики (например, COMË N GO -> COME N GO)
+    normalized_title = ''.join(c for c in unicodedata.normalize('NFD', title) if unicodedata.category(c) != 'Mn')
+    
+    # mp3party лучше ищет, когда запрос в формате "Исполнитель - Название" (в нижнем регистре)
+    query = f"{primary_artist} - {normalized_title}".lower()
     
     import urllib.parse
     search_url = f"https://mp3party.net/search?q={urllib.parse.quote_plus(query)}"
@@ -132,11 +138,11 @@ async def fallback_download_mp3party(
                     continue
 
                 # Фильтр: схожесть названия (>50% или содержит основные слова)
-                expected = f"{artist} {title}".lower()
+                expected = f"{artist} {normalized_title}".lower()
                 sim = difflib.SequenceMatcher(None, link_text_lower, expected).ratio()
                 
                 primary_artist_lower = primary_artist.lower()
-                clean_title = re.sub(r'\(.*?\)|\[.*?\]', '', title).strip().lower()
+                clean_title = re.sub(r'\(.*?\)|\[.*?\]', '', normalized_title).strip().lower()
                 
                 is_substring_match = (primary_artist_lower in link_text_lower) and (clean_title in link_text_lower)
                 

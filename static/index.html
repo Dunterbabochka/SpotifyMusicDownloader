@@ -86,9 +86,9 @@
 
         /* Фикс для автозаполнения браузера (чтобы поле ввода не становилось белым) */
         input:-webkit-autofill,
-        input:-webkit-autofill:hover, 
-        input:-webkit-autofill:focus, 
-        input:-webkit-autofill:active{
+        input:-webkit-autofill:hover,
+        input:-webkit-autofill:focus,
+        input:-webkit-autofill:active {
             -webkit-box-shadow: 0 0 0 30px #1a1a2e inset !important;
             -webkit-text-fill-color: white !important;
             transition: background-color 5000s ease-in-out 0s;
@@ -298,6 +298,8 @@
                         </div>
                     </div>
 
+
+
                     <button onclick="selectFolder()"
                         class="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 transition flex items-center gap-2 flex-shrink-0"
                         title="Выбрать папку для сохранения">
@@ -316,10 +318,14 @@
                     <div class="relative">
                         <button id="btn-services" onclick="toggleServicesMenu()"
                             class="px-4 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 transition whitespace-nowrap">
-                            ⚙️ Источники
+                            ⚙️ Настройки
                         </button>
                         <div id="services-menu"
-                            class="hidden absolute right-0 mt-3 w-56 bg-spotify-dark/95 border border-white/10 rounded-xl p-3 shadow-[0_0_30px_rgba(0,0,0,0.8)] z-[100] animate-fade-in flex flex-col gap-2">
+                            class="hidden absolute right-0 mt-3 w-64 bg-spotify-dark/95 border border-white/10 rounded-xl p-3 shadow-[0_0_30px_rgba(0,0,0,0.8)] z-[100] animate-fade-in flex flex-col gap-2">
+
+                            <div class="text-[10px] text-white/50 uppercase tracking-wider px-1.5 mt-1 font-semibold">
+                                Источники скачивания</div>
+
                             <label
                                 class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
                                 <input type="checkbox" value="yt" class="custom-checkbox service-cb" checked>
@@ -336,6 +342,19 @@
                                 <input type="checkbox" value="mp3party" class="custom-checkbox service-cb" checked>
                                 <span class="text-sm">MP3Party</span>
                             </label>
+
+                            <div class="h-px bg-white/10 my-1"></div>
+
+                            <div class="text-[10px] text-white/50 uppercase tracking-wider px-1.5 font-semibold">Метод
+                                парсинга</div>
+                            <select id="fetch-mode"
+                                class="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50 transition-all appearance-none cursor-pointer pr-8 bg-no-repeat bg-[url('data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'16\' height=\'16\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'white\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'><polyline points=\'6 9 12 15 18 9\'></polyline></svg>')] bg-[length:12px] bg-[position:calc(100%-8px)_center]">
+                                <option value="combo" class="bg-spotify-dark text-white">🔥 Комбо (Chosic+Spotify)
+                                </option>
+                                <option value="chosic" class="bg-spotify-dark text-white">🌐 Только Chosic</option>
+                                <option value="spotifyscraper" class="bg-spotify-dark text-white">⚡ SpotifyClient
+                                </option>
+                            </select>
                         </div>
                     </div>
                 </div>
@@ -388,16 +407,20 @@
                         Снять все
                     </button>
                     <div class="flex items-center ml-1 border-l border-white/10 pl-2">
-                        <label class="flex items-center gap-2 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition relative">
+                        <label
+                            class="flex items-center gap-2 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition relative">
                             <input type="checkbox" id="cb-parachute" class="custom-checkbox" checked>
                             <span class="text-xs text-spotify-light">Скачивать "парашут"</span>
                         </label>
                         <div class="group relative flex items-center ml-1">
-                            <span class="w-4 h-4 rounded-full bg-white/10 flex items-center justify-center text-[10px] text-white/70 hover:bg-white/30 transition shadow-sm cursor-help">
+                            <span
+                                class="w-4 h-4 rounded-full bg-white/10 flex items-center justify-center text-[10px] text-white/70 hover:bg-white/30 transition shadow-sm cursor-help">
                                 ?
                             </span>
-                            <div class="invisible opacity-0 group-hover:visible group-hover:opacity-100 absolute bottom-full -right-2 mb-2 w-[220px] p-2 bg-[#181818] border border-white/10 rounded-lg text-xs text-white/90 shadow-xl z-[100] text-center transition-all duration-200 pointer-events-none">
-                                Если нормальная версия не найдена, доступная версия (ремикс, кавер) скачается в папку «парашут».
+                            <div
+                                class="invisible opacity-0 group-hover:visible group-hover:opacity-100 absolute bottom-full -right-2 mb-2 w-[220px] p-2 bg-[#181818] border border-white/10 rounded-lg text-xs text-white/90 shadow-xl z-[100] text-center transition-all duration-200 pointer-events-none">
+                                Если нормальная версия не найдена, доступная версия (ремикс, кавер) скачается в папку
+                                «парашут».
                             </div>
                         </div>
                     </div>
