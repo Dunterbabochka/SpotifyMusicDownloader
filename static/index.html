@@ -292,7 +292,7 @@
                     <div class="flex-1 relative">
                         <input id="playlist-url" type="text"
                             placeholder="Введите ссылку на Spotify плейлист или трек..."
-                            class="w-full px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 text-sm focus:outline-none focus:border-spotify-green/50 focus:ring-1 focus:ring-spotify-green/30 transition-all duration-300">
+                            class="w-full h-12 px-4 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 text-sm focus:outline-none focus:border-spotify-green/50 focus:ring-1 focus:ring-spotify-green/30 transition-all duration-300">
                         <div id="input-spinner" class="hidden absolute right-3 top-1/2 -translate-y-1/2">
                             <div class="spinner"></div>
                         </div>
@@ -301,13 +301,13 @@
 
 
                     <button onclick="selectFolder()"
-                        class="px-4 py-2.5 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 transition flex items-center gap-2 flex-shrink-0"
+                        class="h-12 px-4 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 transition flex items-center gap-2 flex-shrink-0"
                         title="Выбрать папку для сохранения">
                         📁 Выбрать папку
                     </button>
 
                     <button id="btn-analyze" onclick="analyzePlaylist()"
-                        class="btn-spotify px-6 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2 whitespace-nowrap">
+                        class="btn-spotify h-12 px-6 rounded-xl text-sm font-semibold text-white flex items-center gap-2 whitespace-nowrap">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round"
                                 d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
@@ -317,7 +317,7 @@
 
                     <div class="relative">
                         <button id="btn-services" onclick="toggleServicesMenu()"
-                            class="px-4 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 transition whitespace-nowrap">
+                            class="h-12 px-4 rounded-xl text-sm font-semibold text-white flex items-center gap-2 bg-white/5 hover:bg-white/10 border border-white/10 transition whitespace-nowrap">
                             ⚙️ Настройки
                         </button>
                         <div id="services-menu"
@@ -348,7 +348,7 @@
                             <div class="text-[10px] text-white/50 uppercase tracking-wider px-1.5 font-semibold">Метод
                                 парсинга</div>
                             <select id="fetch-mode"
-                                class="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50 transition-all appearance-none cursor-pointer pr-8 bg-no-repeat bg-[url('data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'16\' height=\'16\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'white\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'><polyline points=\'6 9 12 15 18 9\'></polyline></svg>')] bg-[length:12px] bg-[position:calc(100%-8px)_center]">
+                                class="w-full h-12 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50 transition-all appearance-none cursor-pointer pr-8 bg-no-repeat bg-[url('data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'16\' height=\'16\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'white\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'><polyline points=\'6 9 12 15 18 9\'></polyline></svg>')] bg-[length:12px] bg-[position:calc(100%-8px)_center]">
                                 <option value="combo" class="bg-spotify-dark text-white">🔥 Комбо (Chosic+Spotify)
                                 </option>
                                 <option value="chosic" class="bg-spotify-dark text-white">🌐 Только Chosic</option>
@@ -461,7 +461,7 @@
             <div class="flex items-center justify-between">
                 <div class="flex items-center gap-4">
                     <button id="btn-download" onclick="startDownload()"
-                        class="btn-spotify px-6 py-2.5 rounded-xl text-sm font-semibold text-white flex items-center gap-2">
+                        class="btn-spotify h-12 px-6 rounded-xl text-sm font-semibold text-white flex items-center gap-2">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round"
                                 d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5M16.5 12L12 16.5m0 0L7.5 12m4.5 4.5V3" />
