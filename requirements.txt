@@ -6,3 +6,4 @@ spotifyscraper
 aiofiles
 selenium
 webdriver-manager
+yt-dlp-ejs

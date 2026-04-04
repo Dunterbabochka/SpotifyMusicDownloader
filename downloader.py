@@ -133,6 +133,12 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             return None
 
         def get_ydl_opts(use_strict, custom_outtmpl=None):
+            import os
+            from pathlib import Path
+            current_dir = str(Path(__file__).resolve().parent)
+            if current_dir not in os.environ["PATH"]:
+                os.environ["PATH"] = current_dir + os.pathsep + os.environ["PATH"]
+
             opts = {
                 "format": "bestaudio/best",
                 "postprocessors": [{
