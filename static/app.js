@@ -6,9 +6,10 @@
 
 // ─── Глобальное состояние ──────────────────────────────────────────────────
 let allTracks = [];          // Все треки из плейлиста
-let downloadedFiles = {};    // { track_id: filename } — скачанные файлы
+let downloadedFiles = {};    // { track_id: { filename, is_parachute } }
 let isDownloading = false;   // Флаг процесса скачивания
 let ws = null;               // WebSocket-соединение
+let parachuteWs = null;      // WebSocket для парашют-модалки
 
 // ─── DOM-элементы ──────────────────────────────────────────────────────────
 const $url = document.getElementById('playlist-url');
@@ -239,7 +240,21 @@ function onAllDone(totalTracks) {
     $btnDownload.disabled = false;
     $btnDownloadText.textContent = 'Скачать выбранные';
 
-    showToast(`✅ Все треки успешно сохранены в папку!`, 'success');
+    // Собираем парашют-треки
+    const parachuteTracks = [];
+    for (const [trackId, info] of Object.entries(downloadedFiles)) {
+        if (info.is_parachute) {
+            const track = allTracks.find(t => t.id === trackId);
+            if (track) parachuteTracks.push(track);
+        }
+    }
+
+    if (parachuteTracks.length > 0) {
+        showToast(`Скачивание завершено. ${parachuteTracks.length} трек(ов) попали в «парашют» 🪂`, 'warning');
+        setTimeout(() => openParachuteModal(parachuteTracks), 600);
+    } else {
+        showToast(`✅ Все треки успешно сохранены в папку!`, 'success');
+    }
 }
 
 // ─── Обновление UI статуса трека ───────────────────────────────────────────
@@ -423,3 +438,244 @@ document.addEventListener('click', (e) => {
         menu.classList.add('hidden');
     }
 });
+
+// ─── Модальное окно «Парашюты» ─────────────────────────────────────────────
+
+function openParachuteModal(tracks) {
+    const $modal = document.getElementById('parachute-modal');
+    const $list = document.getElementById('parachute-list');
+    const $counter = document.getElementById('parachute-counter');
+
+    $list.innerHTML = '';
+    $counter.textContent = `${tracks.length} трек(ов)`;
+
+    tracks.forEach((track) => {
+        const item = document.createElement('div');
+        item.className = 'parachute-item';
+        item.id = `parachute-item-${track.id}`;
+
+        item.innerHTML = `
+            <div class="flex items-center gap-3">
+                <img src="${track.cover_url || ''}" alt=""
+                     class="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-white/5"
+                     onerror="this.style.display='none'">
+                <div class="flex-1 min-w-0">
+                    <p class="text-sm font-medium text-white truncate">${escapeHtml(track.title)}</p>
+                    <p class="text-xs text-white/50 truncate">${escapeHtml(track.artist)} · ${escapeHtml(track.album)}</p>
+                </div>
+                <div id="parachute-badge-${track.id}" class="flex-shrink-0">
+                    <span class="status-badge bg-yellow-500/15 text-yellow-300">🪂 Парашют</span>
+                </div>
+            </div>
+
+            <div class="parachute-actions" id="parachute-actions-${track.id}">
+                <button class="parachute-btn btn-green" onclick="parachuteRetry('${track.id}')">
+                    🔄 Повторный поиск
+                </button>
+                <button class="parachute-btn btn-blue" onclick="parachuteToggleCustom('${track.id}')">
+                    ✏️ Ввести название
+                </button>
+                <button class="parachute-btn btn-purple" onclick="parachuteToggleUrl('${track.id}')">
+                    🔗 Указать ссылку
+                </button>
+            </div>
+
+            <!-- Раскрывающийся блок: кастомное название -->
+            <div id="parachute-custom-${track.id}" style="display:none;">
+                <div class="parachute-expand">
+                    <div class="flex gap-2 mb-2">
+                        <input type="text" id="parachute-artist-${track.id}" placeholder="Исполнитель" value="${escapeHtml(track.artist)}">
+                        <input type="text" id="parachute-title-${track.id}" placeholder="Название" value="${escapeHtml(track.title)}">
+                    </div>
+                    <button class="parachute-btn btn-green" onclick="parachuteRetryCustom('${track.id}')">
+                        🔍 Искать по этим данным
+                    </button>
+                </div>
+            </div>
+
+            <!-- Раскрывающийся блок: URL -->
+            <div id="parachute-url-${track.id}" style="display:none;">
+                <div class="parachute-expand">
+                    <div class="flex gap-2">
+                        <input type="text" id="parachute-url-input-${track.id}" placeholder="Вставьте ссылку (YouTube, SoundCloud, прямая ссылка на mp3)" style="flex:1;">
+                        <button class="parachute-btn btn-purple" onclick="parachuteDownloadUrl('${track.id}')">
+                            ⬇ Скачать
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Статус -->
+            <div class="parachute-status" id="parachute-status-${track.id}"></div>
+        `;
+
+        $list.appendChild(item);
+    });
+
+    $modal.style.display = 'flex';
+    $modal.classList.remove('closing');
+
+    // Открываем WebSocket для парашют-операций
+    connectParachuteWs();
+}
+
+function closeParachuteModal() {
+    const $modal = document.getElementById('parachute-modal');
+    $modal.classList.add('closing');
+    setTimeout(() => {
+        $modal.style.display = 'none';
+        $modal.classList.remove('closing');
+    }, 280);
+
+    // Закрываем WebSocket
+    if (parachuteWs && parachuteWs.readyState === WebSocket.OPEN) {
+        parachuteWs.close();
+        parachuteWs = null;
+    }
+}
+
+function connectParachuteWs() {
+    if (parachuteWs && parachuteWs.readyState === WebSocket.OPEN) return;
+
+    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    parachuteWs = new WebSocket(`${protocol}//${window.location.host}/ws/parachute`);
+
+    parachuteWs.onmessage = (event) => {
+        const msg = JSON.parse(event.data);
+        if (msg.error && !msg.track_id) {
+            showToast(`Ошибка: ${msg.error}`, 'error');
+            return;
+        }
+
+        const trackId = msg.track_id;
+        if (!trackId) return;
+
+        const $status = document.getElementById(`parachute-status-${trackId}`);
+        const $badge = document.getElementById(`parachute-badge-${trackId}`);
+        const $actions = document.getElementById(`parachute-actions-${trackId}`);
+
+        if (!$status) return;
+
+        switch (msg.status) {
+            case 'searching':
+                $status.innerHTML = '<span class="text-blue-300">🔍 Поиск...</span>';
+                setParachuteActionsDisabled(trackId, true);
+                break;
+            case 'downloading':
+                const pct = Math.round(msg.progress || 0);
+                $status.innerHTML = `<span class="text-yellow-300">⬇ Скачивание... ${pct}%</span>`;
+                break;
+            case 'tagging':
+                $status.innerHTML = '<span class="text-purple-300">🏷 Запись тегов...</span>';
+                break;
+            case 'done':
+                $status.innerHTML = '<span class="text-green-300">✅ Успешно скачан!</span>';
+                if ($badge) $badge.innerHTML = '<span class="status-badge bg-green-500/20 text-green-300">✓ Готово</span>';
+                if ($actions) $actions.style.display = 'none';
+                // Скрыть раскрывающиеся панели
+                const $customPanel = document.getElementById(`parachute-custom-${trackId}`);
+                const $urlPanel = document.getElementById(`parachute-url-${trackId}`);
+                if ($customPanel) $customPanel.style.display = 'none';
+                if ($urlPanel) $urlPanel.style.display = 'none';
+                // Обновляем статус в основном списке
+                updateTrackStatus(trackId, 'done', 100, '', msg.filename, false);
+                // Убираем из downloadedFiles как парашют
+                if (downloadedFiles[trackId]) {
+                    downloadedFiles[trackId].is_parachute = false;
+                    if (msg.filename) downloadedFiles[trackId].filename = msg.filename;
+                }
+                break;
+            case 'error':
+                $status.innerHTML = `<span class="text-red-300">❌ ${escapeHtml(msg.error || 'Ошибка')}</span>`;
+                setParachuteActionsDisabled(trackId, false);
+                break;
+        }
+    };
+
+    parachuteWs.onerror = () => {
+        showToast('Ошибка подключения к серверу парашютов', 'error');
+    };
+}
+
+function setParachuteActionsDisabled(trackId, disabled) {
+    const $actions = document.getElementById(`parachute-actions-${trackId}`);
+    if ($actions) {
+        $actions.querySelectorAll('button').forEach(btn => btn.disabled = disabled);
+    }
+    // Также блокируем кнопки в раскрывающихся панелях
+    const $customPanel = document.getElementById(`parachute-custom-${trackId}`);
+    const $urlPanel = document.getElementById(`parachute-url-${trackId}`);
+    if ($customPanel) $customPanel.querySelectorAll('button').forEach(btn => btn.disabled = disabled);
+    if ($urlPanel) $urlPanel.querySelectorAll('button').forEach(btn => btn.disabled = disabled);
+}
+
+function parachuteToggleCustom(trackId) {
+    const $panel = document.getElementById(`parachute-custom-${trackId}`);
+    const $urlPanel = document.getElementById(`parachute-url-${trackId}`);
+    if ($urlPanel) $urlPanel.style.display = 'none';
+    if ($panel) $panel.style.display = $panel.style.display === 'none' ? 'block' : 'none';
+}
+
+function parachuteToggleUrl(trackId) {
+    const $panel = document.getElementById(`parachute-url-${trackId}`);
+    const $customPanel = document.getElementById(`parachute-custom-${trackId}`);
+    if ($customPanel) $customPanel.style.display = 'none';
+    if ($panel) $panel.style.display = $panel.style.display === 'none' ? 'block' : 'none';
+}
+
+function getTrackDataById(trackId) {
+    return allTracks.find(t => t.id === trackId) || null;
+}
+
+function parachuteRetry(trackId) {
+    const track = getTrackDataById(trackId);
+    if (!track || !parachuteWs || parachuteWs.readyState !== WebSocket.OPEN) return;
+
+    const selectedServices = Array.from(document.querySelectorAll('.service-cb:checked')).map(cb => cb.value);
+
+    parachuteWs.send(JSON.stringify({
+        action: 'retry',
+        track: track,
+        services: selectedServices,
+    }));
+}
+
+function parachuteRetryCustom(trackId) {
+    const track = getTrackDataById(trackId);
+    if (!track || !parachuteWs || parachuteWs.readyState !== WebSocket.OPEN) return;
+
+    const customArtist = document.getElementById(`parachute-artist-${trackId}`)?.value.trim() || '';
+    const customTitle = document.getElementById(`parachute-title-${trackId}`)?.value.trim() || '';
+
+    if (!customArtist && !customTitle) {
+        showToast('Введите хотя бы исполнителя или название', 'warning');
+        return;
+    }
+
+    const selectedServices = Array.from(document.querySelectorAll('.service-cb:checked')).map(cb => cb.value);
+
+    parachuteWs.send(JSON.stringify({
+        action: 'retry',
+        track: track,
+        services: selectedServices,
+        custom_artist: customArtist,
+        custom_title: customTitle,
+    }));
+}
+
+function parachuteDownloadUrl(trackId) {
+    const track = getTrackDataById(trackId);
+    if (!track || !parachuteWs || parachuteWs.readyState !== WebSocket.OPEN) return;
+
+    const url = document.getElementById(`parachute-url-input-${trackId}`)?.value.trim() || '';
+    if (!url) {
+        showToast('Вставьте ссылку на трек', 'warning');
+        return;
+    }
+
+    parachuteWs.send(JSON.stringify({
+        action: 'download_url',
+        track: track,
+        url: url,
+    }));
+}

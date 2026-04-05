@@ -17,7 +17,7 @@ from config import app
 import config
 from spotify_utils import fetch_playlist_tracks
 from chosic_scraper import fetch_playlist_tracks_chosic
-from downloader import download_track
+from downloader import download_track, download_by_url
 
 
 # ─── Pydantic-модели ────────────────────────────────────────────────────────
@@ -139,6 +139,77 @@ async def ws_download(websocket: WebSocket):
         print("🔌 WebSocket отключён клиентом.")
     except Exception as e:
         print(f"❌ Ошибка WebSocket: {e}")
+        traceback.print_exc()
+        try:
+            await websocket.send_json({"error": str(e)})
+        except Exception:
+            pass
+
+
+@app.websocket("/ws/parachute")
+async def ws_parachute(websocket: WebSocket):
+    """
+    WebSocket для управления парашют-треками.
+    Принимает JSON-сообщения:
+      - {"action": "retry", "track": {...}, "services": [...], "custom_artist": "...", "custom_title": "..."}
+      - {"action": "download_url", "track": {...}, "url": "..."}
+    """
+    await websocket.accept()
+
+    try:
+        while True:
+            data = await websocket.receive_json()
+            action = data.get("action")
+            track = data.get("track")
+
+            if not track:
+                await websocket.send_json({"error": "Данные трека отсутствуют."})
+                continue
+
+            if action == "retry":
+                # Повторный поиск — с возможной подменой artist/title
+                custom_artist = data.get("custom_artist", "").strip()
+                custom_title = data.get("custom_title", "").strip()
+                services = data.get("services", ["yt", "sc", "mp3party"])
+
+                # Создаём модифицированную копию трека
+                retry_track = dict(track)
+                if custom_artist:
+                    retry_track["artist"] = custom_artist
+                if custom_title:
+                    retry_track["title"] = custom_title
+
+                # Удаляем старый парашют-файл перед повторным поиском
+                from utils import sanitize_filename
+                old_safe = sanitize_filename(f"{track['artist']} - {track['title']}")
+                old_parachute = config.DOWNLOADS_DIR / "парашут" / f"{old_safe}.mp3"
+                if old_parachute.exists():
+                    old_parachute.unlink(missing_ok=True)
+                    print(f"🗑️ Удалён старый парашют-файл: {old_parachute.name}")
+
+                # Скачиваем без парашюта (use_parachute=False)
+                await download_track(retry_track, websocket, 0, services, use_parachute=False)
+
+            elif action == "download_url":
+                url = data.get("url", "").strip()
+                if not url:
+                    await websocket.send_json({
+                        "track_id": track.get("id"),
+                        "status": "error",
+                        "progress": 0,
+                        "error": "URL не указан.",
+                    })
+                    continue
+
+                await download_by_url(track, url, websocket)
+
+            else:
+                await websocket.send_json({"error": f"Неизвестное действие: {action}"})
+
+    except WebSocketDisconnect:
+        print("🔌 Parachute WebSocket отключён клиентом.")
+    except Exception as e:
+        print(f"❌ Ошибка Parachute WebSocket: {e}")
         traceback.print_exc()
         try:
             await websocket.send_json({"error": str(e)})

@@ -334,3 +334,149 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         print(f"❌ Ошибка при скачивании '{title} - {artist}': {error_msg}")
         traceback.print_exc()
         await send_status("error", 0, error=error_msg)
+
+
+async def download_by_url(track: Dict[str, Any], url: str, websocket: WebSocket):
+    """
+    Скачивает трек по указанной пользователем ссылке (YouTube, SoundCloud, прямой URL).
+    Сохраняет в основную папку, прописывает ID3-теги, удаляет старый парашют-файл.
+    """
+    track_id = track["id"]
+    title = track["title"]
+    artist = track["artist"]
+    album = track["album"]
+    cover_url = track.get("cover_url", "")
+
+    safe_name = sanitize_filename(f"{artist} - {title}")
+    output_path = config.DOWNLOADS_DIR / f"{safe_name}.mp3"
+    parachute_path = config.DOWNLOADS_DIR / "парашут" / f"{safe_name}.mp3"
+
+    async def send_status(status: str, progress: float = 0, error: str = ""):
+        try:
+            await websocket.send_json({
+                "track_id": track_id,
+                "status": status,
+                "progress": progress,
+                "error": error,
+                "filename": f"{safe_name}.mp3",
+            })
+        except Exception:
+            pass
+
+    try:
+        await send_status("downloading", 0)
+
+        import os
+        current_dir = str(Path(__file__).resolve().parent)
+        if current_dir not in os.environ["PATH"]:
+            os.environ["PATH"] = current_dir + os.pathsep + os.environ["PATH"]
+
+        is_direct_url = not any(domain in url.lower() for domain in [
+            "youtube.com", "youtu.be", "soundcloud.com", "music.youtube.com",
+        ])
+
+        loop = asyncio.get_event_loop()
+
+        if is_direct_url and (url.lower().endswith(".mp3") or "mp3" in url.lower()):
+            # Прямая ссылка на mp3 — скачиваем через aiohttp
+            import aiohttp
+            await send_status("downloading", 10)
+            async with aiohttp.ClientSession() as session:
+                headers = {
+                    "User-Agent": (
+                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) "
+                        "Chrome/125.0.0.0 Safari/537.36"
+                    ),
+                }
+                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=120), allow_redirects=True) as resp:
+                    if resp.status != 200:
+                        raise RuntimeError(f"HTTP {resp.status} при скачивании файла")
+                    data = await resp.read()
+                    if len(data) < 50000:
+                        raise RuntimeError(f"Файл слишком маленький ({len(data)} байт)")
+                    with open(output_path, "wb") as f:
+                        f.write(data)
+            await send_status("downloading", 90)
+        else:
+            # YouTube / SoundCloud / другой сайт — yt-dlp
+            last_progress = {"value": 0}
+
+            def progress_hook(d):
+                if d["status"] == "downloading":
+                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                    downloaded = d.get("downloaded_bytes", 0)
+                    if total > 0:
+                        last_progress["value"] = round((downloaded / total) * 100, 1)
+
+            opts = {
+                "format": "bestaudio/best",
+                "postprocessors": [{
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "320",
+                }],
+                "outtmpl": str(output_path.with_suffix(".%(ext)s")),
+                "quiet": True,
+                "no_warnings": True,
+                "progress_hooks": [progress_hook],
+                "noplaylist": True,
+            }
+            if config.COOKIES_FILE.exists():
+                opts["cookiefile"] = str(config.COOKIES_FILE)
+
+            def do_download():
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    if not info:
+                        raise RuntimeError("yt-dlp вернул пустой результат")
+                return info
+
+            task = loop.run_in_executor(None, do_download)
+            while not task.done():
+                await asyncio.sleep(0.5)
+                await send_status("downloading", last_progress["value"])
+            await task
+
+        if not output_path.exists():
+            raise RuntimeError(f"Файл {output_path.name} не был создан")
+        if output_path.stat().st_size < 50000:
+            output_path.unlink(missing_ok=True)
+            raise RuntimeError("Скачанный файл пустой или повреждён (<50KB)")
+
+        # Тегирование ID3
+        await send_status("tagging", 100)
+        try:
+            audio = MP3(str(output_path), ID3=ID3)
+        except ID3NoHeaderError:
+            audio = MP3(str(output_path))
+            audio.add_tags()
+
+        audio.tags.add(TIT2(encoding=3, text=title))
+        audio.tags.add(TPE1(encoding=3, text=artist))
+        audio.tags.add(TALB(encoding=3, text=album))
+
+        if cover_url:
+            try:
+                cover_data = urlopen(cover_url, timeout=15).read()
+                audio.tags.add(APIC(
+                    encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover_data,
+                ))
+            except Exception:
+                pass
+
+        audio.save()
+
+        # Удаляем старый парашют-файл
+        if parachute_path.exists():
+            parachute_path.unlink(missing_ok=True)
+            print(f"🗑️ Удалён парашют-файл: {parachute_path.name}")
+
+        await send_status("done", 100)
+        print(f"✅ Скачан по ссылке: {output_path.name}")
+
+    except Exception as e:
+        error_msg = str(e)
+        print(f"❌ Ошибка при скачивании по ссылке '{title} - {artist}': {error_msg}")
+        traceback.print_exc()
+        await send_status("error", 0, error=error_msg)

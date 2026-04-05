@@ -16,7 +16,7 @@
   <p><b>Лёгкий способ бесплатно скачать музыку со Spotify!</b> 🎧✨</p>
 
   <!-- Плашка с версией (Чтобы изменить, поменяй v2.0.0 в ссылке ниже) -->
-  <img src="https://img.shields.io/badge/Версия-v2.0.0-1ED760?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Версия-v2.2.0-1ED760?style=flat-square" alt="Version">
     
 </div>
 
