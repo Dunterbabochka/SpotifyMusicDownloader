@@ -41,12 +41,12 @@
 ## Нюансы
 
 1. С недавнего времени для корректной работы программы требуется deno.exe.
-  - Ссылка на офф. Github репозиторий: https://github.com/denoland/deno/
-  - Ссылка на файл с Google Drive: https://drive.google.com/file/d/1yFp8PP0etJw7YO6XVsTKasyD3BNbjm4l/view?usp=sharing
+  - Ссылка на офф. [Github репозиторий](https://github.com/denoland/deno/)
+  - Ссылка на файл с [Google Drive](https://drive.google.com/file/d/1yFp8PP0etJw7YO6XVsTKasyD3BNbjm4l/view?usp=sharing)
 
 2. Так-же для корректной установки песен с Youtube Music можно поместить в папку с программой ваш cookie файл.
 (программа может работать и без него, но если сыпит ошибками - следует добавить)
-  - Ссылка на расширения для Chrome: https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc
+  - Ссылка на [расширения для Chrome](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc)
     1. Заходите на Youtube
     2. В расширении нажимаете "Export"
     3. Переминуйте файл в "cookies.txt"
@@ -74,26 +74,22 @@
 
 ## Запуск
 
-Клонируйте репозиторий
+1. Установите и распакуйте архив в любую папку
 
-```bash
-  git clone [link]
-```
-
-Передийте в папку с проектом
+2. Передийте в папку с проектом
 
 ```bash
   cd my-project
 ```
 
 
-Установите зависимости
+3. Установите зависимости
 
 ```bash
   pip install -r requirements.txt
 ```
 
-Запустите сервер от имени администратора
+4. Запустите прогу от имени администратора
 
 ```bash
   python main.py
