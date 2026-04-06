@@ -59,6 +59,10 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         clean_artist = sanitize_search_query(artist)
         target_duration = track.get("duration_ms", 0) / 1000
 
+        # ═══ Определяем первого артиста для фоллбэков ═══
+        primary_artist = sanitize_search_query(artist.split(',')[0].strip())
+        has_multiple_artists = ',' in artist
+
         # ═══ Поисковые запросы (цепочка - Часть 1: YouTube) ═══
         search_plan_yt = []
         if isrc and "yt" in services:
@@ -66,11 +70,17 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         if "yt" in services:
             search_plan_yt.append((f"ytsearch3:{clean_artist} - {clean_title} topic", True))
             search_plan_yt.append((f"ytsearch3:{clean_artist} - {clean_title} official audio", True))
+            # Фоллбэк: поиск только по основному артисту (для мульти-артист треков)
+            if has_multiple_artists:
+                search_plan_yt.append((f"ytsearch3:{primary_artist} - {clean_title}", True))
 
         # ═══ Поисковые запросы (цепочка - Часть 2: SoundCloud) ═══
         search_plan_sc = []
         if "sc" in services:
             search_plan_sc.append((f"scsearch5:{clean_artist} - {clean_title}", True))
+            # Фоллбэк: поиск только по основному артисту
+            if has_multiple_artists:
+                search_plan_sc.append((f"scsearch5:{primary_artist} - {clean_title}", True))
 
         bad_words = [
             "slowed", "reverb",
@@ -108,15 +118,34 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
                     return msg
 
-            clean_a_lower = clean_artist.split(',')[0].strip().lower()
+            # Используем оригинальный artist (с запятыми) для корректного разделения
+            all_artists = [a.strip().lower() for a in artist.split(',')]
+            primary_artist_lower = all_artists[0]
             clean_t_lower = clean_title.lower()
-            has_artist = clean_a_lower in yt_title
-            has_title = clean_t_lower in yt_title
-            sim_full = difflib.SequenceMatcher(None, yt_title, f"{clean_a_lower} {clean_t_lower}").ratio()
-            sim_title = difflib.SequenceMatcher(None, yt_title, clean_t_lower).ratio()
-            max_sim = max(sim_full, sim_title)
 
-            if not (has_artist and has_title) and max_sim < 0.6:
+            # Проверяем наличие ЛЮБОГО артиста в заголовке видео
+            has_any_artist = any(a in yt_title for a in all_artists)
+            has_title = clean_t_lower in yt_title
+
+            # Считаем схожесть по нескольким вариантам
+            similarities = []
+            # Полное сравнение: "артист название"
+            similarities.append(difflib.SequenceMatcher(None, yt_title, f"{primary_artist_lower} {clean_t_lower}").ratio())
+            # Только название (важно для коротких треков типа "CRUNK")
+            similarities.append(difflib.SequenceMatcher(None, yt_title, clean_t_lower).ratio())
+            # Сравнение с форматом "артист - название"
+            similarities.append(difflib.SequenceMatcher(None, yt_title, f"{primary_artist_lower} - {clean_t_lower}").ratio())
+            # Для каждого артиста отдельно
+            for a in all_artists:
+                similarities.append(difflib.SequenceMatcher(None, yt_title, f"{a} {clean_t_lower}").ratio())
+            max_sim = max(similarities)
+
+            # Принимаем если: (любой артист + название в заголовке) ИЛИ (только название + схожесть >= 0.4) ИЛИ (схожесть >= 0.6)
+            title_match = has_title and max_sim >= 0.4
+            artist_title_match = has_any_artist and has_title
+            similarity_match = max_sim >= 0.6
+
+            if not (artist_title_match or title_match or similarity_match):
                 msg = f"Отклонено: низкая схожесть ({max_sim:.2f})"
                 print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
                 return msg
@@ -129,7 +158,7 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
                     return msg
 
             dur_str = f"{yt_duration:.0f}с" if yt_duration else "?с"
-            print(f"[Фильтр] ✅ Принято: '{yt_title_raw}' ({dur_str})")
+            print(f"[Фильтр] ✅ Принято: '{yt_title_raw}' ({dur_str}) [sim={max_sim:.2f}]")
             return None
 
         def get_ydl_opts(use_strict, custom_outtmpl=None):
