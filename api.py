@@ -12,6 +12,7 @@ from tkinter import filedialog
 from fastapi import WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+import aiohttp
 
 from config import app
 import config
@@ -69,26 +70,55 @@ async def api_fetch_playlist(req: PlaylistRequest):
                 else:
                     raise
 
-            # Мержим cover_url из SpotifyScraper в треки Chosic (у Chosic нет обложек)
+            # Мержим cover_url и id из SpotifyScraper в треки Chosic (у Chosic нет обложек и ID)
             if spotify_tracks and tracks is not spotify_tracks:
-                cover_map = {}
+                spotify_map = {}
                 for st in spotify_tracks:
                     key = (st["title"].lower().strip(), st["artist"].lower().strip())
-                    if st.get("cover_url"):
-                        cover_map[key] = st["cover_url"]
+                    spotify_map[key] = st
                     title_key = st["title"].lower().strip()
-                    if st.get("cover_url") and title_key not in cover_map:
-                        cover_map[title_key] = st["cover_url"]
+                    if title_key not in spotify_map:
+                        spotify_map[title_key] = st
 
                 for t in tracks:
-                    if not t.get("cover_url"):
-                        key = (t["title"].lower().strip(), t["artist"].lower().strip())
-                        if key in cover_map:
-                            t["cover_url"] = cover_map[key]
-                        else:
-                            title_key = t["title"].lower().strip()
-                            if title_key in cover_map:
-                                t["cover_url"] = cover_map[title_key]
+                    st_match = None
+                    key = (t["title"].lower().strip(), t["artist"].lower().strip())
+                    if key in spotify_map:
+                        st_match = spotify_map[key]
+                    else:
+                        title_key = t["title"].lower().strip()
+                        if title_key in spotify_map:
+                            st_match = spotify_map[title_key]
+                            
+                    if st_match:
+                        if "chosic_track_" in t.get("id", ""):
+                            t["id"] = st_match.get("id", t["id"])
+                        if not t.get("cover_url"):
+                            t["cover_url"] = st_match.get("cover_url", "")
+
+        # Дообогащаем обложки через OEmbed для всех треков (так как get_playlist_info не отдаёт album.images)
+        async def enrich_covers(track_list):
+            async def fetch_cover(session, t):
+                if t.get("cover_url"):
+                    return
+                tid = t.get("id", "")
+                if "spotify:track:" in tid or (len(tid) == 22 and tid.isalnum()):
+                    url_id = tid if "spotify:track:" in tid else f"spotify:track:{tid}"
+                    try:
+                        async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=5) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                if data.get("thumbnail_url"):
+                                    t["cover_url"] = data["thumbnail_url"]
+                    except Exception:
+                        pass
+            
+            async with aiohttp.ClientSession() as session:
+                tasks = [fetch_cover(session, t) for t in track_list]
+                await asyncio.gather(*tasks)
+
+        await enrich_covers(tracks)
+
     return {
         "playlist_name": playlist_name,
         "playlist_image": playlist_image,
