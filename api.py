@@ -46,14 +46,49 @@ async def api_fetch_playlist(req: PlaylistRequest):
     elif req.fetch_mode == "chosic":
         playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks_chosic(req.url)
     else:  # "combo"
-        try:
-            # Получаем метаданные (название, обложка) быстрым клиентом
-            playlist_name, playlist_image, playlist_owner, _ = fetch_playlist_tracks(req.url)
-        except Exception:
-            playlist_name, playlist_image, playlist_owner = "Spotify Playlist", "", "Unknown"
-            
-        # Получаем полный список треков через Chosic
-        _, _, _, tracks = fetch_playlist_tracks_chosic(req.url)
+        is_single_track = "/track/" in req.url
+
+        if is_single_track:
+            # Одиночный трек — Chosic не нужен, SpotifyScraper справляется сам
+            playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks(req.url)
+        else:
+            # Плейлист — берём метаданные + обложки из SpotifyScraper, треки из Chosic
+            spotify_tracks = []
+            try:
+                playlist_name, playlist_image, playlist_owner, spotify_tracks = fetch_playlist_tracks(req.url)
+            except Exception:
+                playlist_name, playlist_image, playlist_owner = "Spotify Playlist", "", "Unknown"
+
+            try:
+                _, _, _, tracks = fetch_playlist_tracks_chosic(req.url)
+            except Exception as e:
+                # Если Chosic упал (ChromeDriver и т.д.), используем треки из SpotifyScraper
+                print(f"⚠️ Chosic не сработал, используем SpotifyScraper: {e}")
+                if spotify_tracks:
+                    tracks = spotify_tracks
+                else:
+                    raise
+
+            # Мержим cover_url из SpotifyScraper в треки Chosic (у Chosic нет обложек)
+            if spotify_tracks and tracks is not spotify_tracks:
+                cover_map = {}
+                for st in spotify_tracks:
+                    key = (st["title"].lower().strip(), st["artist"].lower().strip())
+                    if st.get("cover_url"):
+                        cover_map[key] = st["cover_url"]
+                    title_key = st["title"].lower().strip()
+                    if st.get("cover_url") and title_key not in cover_map:
+                        cover_map[title_key] = st["cover_url"]
+
+                for t in tracks:
+                    if not t.get("cover_url"):
+                        key = (t["title"].lower().strip(), t["artist"].lower().strip())
+                        if key in cover_map:
+                            t["cover_url"] = cover_map[key]
+                        else:
+                            title_key = t["title"].lower().strip()
+                            if title_key in cover_map:
+                                t["cover_url"] = cover_map[title_key]
     return {
         "playlist_name": playlist_name,
         "playlist_image": playlist_image,

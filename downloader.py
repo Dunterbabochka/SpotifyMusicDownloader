@@ -4,6 +4,7 @@ downloader.py — Логика скачивания трека: поиск на 
 
 import asyncio
 import difflib
+import re
 import traceback
 from pathlib import Path
 from typing import Dict, Any
@@ -12,11 +13,44 @@ from urllib.request import urlopen
 import yt_dlp
 from fastapi import WebSocket
 from mutagen.mp3 import MP3
+from mutagen.mp3 import HeaderNotFoundError
 from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, ID3NoHeaderError
 
 import config
 from utils import sanitize_filename, sanitize_search_query
-from mp3party import fallback_download_mp3party
+from mp3party import fallback_download_mp3party, fast_download
+
+
+def _fix_spotify_cover_url(url: str) -> str:
+    """Исправляет нерабочие Spotify CDN URL на рабочий домен i.scdn.co."""
+    if not url:
+        return url
+    # image-cdn-fa.spotifycdn.com/image/... → i.scdn.co/image/...
+    url = re.sub(
+        r'https?://image-cdn-[a-z]+\.spotifycdn\.com/',
+        'https://i.scdn.co/',
+        url,
+    )
+    return url
+
+
+def _download_cover(url: str) -> bytes | None:
+    """Скачивает обложку, возвращает байты JPEG/PNG или None."""
+    url = _fix_spotify_cover_url(url)
+    if not url:
+        return None
+    print(f"🖼️ Скачиваем обложку: {url[:100]}")
+    try:
+        data = urlopen(url, timeout=15).read()
+    except Exception as e:
+        print(f"⚠️ Не удалось скачать обложку: {e}")
+        return None
+    # Валидация: JPEG начинается с FF D8, PNG с 89 50 4E 47
+    if data[:2] == b'\xff\xd8' or data[:4] == b'\x89PNG':
+        print(f"✅ Обложка загружена ({len(data) // 1024} KB)")
+        return data
+    print(f"⚠️ Скачанные данные не являются изображением ({len(data)} байт, начало: {data[:20]})")
+    return None
 
 
 async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int, services: list, use_parachute: bool = False):
@@ -337,25 +371,28 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
             audio = MP3(str(output_path))
             audio.add_tags()
 
+        if audio.tags is None:
+            audio.add_tags()
+
         audio.tags.add(TIT2(encoding=3, text=title))
         audio.tags.add(TPE1(encoding=3, text=artist))
         audio.tags.add(TALB(encoding=3, text=album))
 
         # 3. Вшиваем обложку из Spotify
         if cover_url:
-            try:
-                cover_data = urlopen(cover_url, timeout=15).read()
+            cover_data = _download_cover(cover_url)
+            if cover_data:
+                mime = "image/png" if cover_data[:4] == b'\x89PNG' else "image/jpeg"
                 audio.tags.add(APIC(
-                    encoding=3,
-                    mime="image/jpeg",
-                    type=3,
-                    desc="Cover",
-                    data=cover_data,
+                    encoding=3, mime=mime, type=3, desc="Cover", data=cover_data,
                 ))
-            except Exception:
-                pass
+                print(f"✅ Обложка вшита в '{title}'")
+            else:
+                print(f"⚠️ Обложка не вшита для '{title}' (не удалось скачать)")
+        else:
+            print(f"⚠️ cover_url пустой, обложка не будет вшита для '{title}'")
 
-        audio.save()
+        audio.save(v2_version=3)
         await send_status("done", 100, is_parachute=is_parachute_used)
 
     except Exception as e:
@@ -400,13 +437,93 @@ async def download_by_url(track: Dict[str, Any], url: str, websocket: WebSocket)
         if current_dir not in os.environ["PATH"]:
             os.environ["PATH"] = current_dir + os.pathsep + os.environ["PATH"]
 
+        # Проверяем, является ли URL ссылкой на mp3party.net
+        is_mp3party_url = "mp3party.net" in url.lower()
+
         is_direct_url = not any(domain in url.lower() for domain in [
             "youtube.com", "youtu.be", "soundcloud.com", "music.youtube.com",
+            "mp3party.net",
         ])
 
         loop = asyncio.get_event_loop()
 
-        if is_direct_url and (url.lower().endswith(".mp3") or "mp3" in url.lower()):
+        if is_mp3party_url:
+            # Ссылка на mp3party.net — извлекаем ID трека и скачиваем с CDN
+            import aiohttp
+            mp3party_match = re.search(r'/music/(\d+)', url)
+            if not mp3party_match:
+                raise RuntimeError(f"Не удалось извлечь ID трека из mp3party URL: {url}")
+            track_id_mp3 = mp3party_match.group(1)
+            print(f"🌐 [mp3party] Скачивание по прямой ссылке, ID: {track_id_mp3}")
+
+            await send_status("downloading", 10)
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/125.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+            }
+
+            async with aiohttp.ClientSession() as session:
+                # Сначала «посещаем» страницу трека (для корректных cookie/referer)
+                track_page_url = f"https://mp3party.net/music/{track_id_mp3}"
+                try:
+                    async with session.get(track_page_url, headers=headers, timeout=15) as _:
+                        pass
+                except Exception:
+                    pass
+
+                dl_headers = {**headers, "Referer": "https://mp3party.net/"}
+                urls_to_try = [
+                    f"https://dl2.mp3party.net/online/{track_id_mp3}.mp3",
+                    f"https://dl2.mp3party.net/download/{track_id_mp3}",
+                ]
+
+                # Пробуем получить CDN URL через API
+                api_url = "https://mp3party.net/song_permissions/"
+                api_headers = {**headers, "Referer": track_page_url, "X-Requested-With": "XMLHttpRequest"}
+                try:
+                    async with session.post(api_url, headers=api_headers, json={"ids": [track_id_mp3]}, timeout=15) as api_resp:
+                        if api_resp.status == 200:
+                            api_data = await api_resp.json()
+                            if isinstance(api_data, dict):
+                                cdn_play = api_data.get("cdn_play_url")
+                                cdn_dl = api_data.get("cdn_download_url")
+                                if cdn_play:
+                                    urls_to_try.insert(0, cdn_play)
+                                if cdn_dl:
+                                    urls_to_try.append(cdn_dl)
+                except Exception as e:
+                    print(f"[mp3party] ⚠️ Ошибка API song_permissions: {e}")
+
+                urls_to_try = list(dict.fromkeys(urls_to_try))
+                data = None
+                for dl_url in urls_to_try:
+                    try:
+                        print(f"[mp3party] ⬇️  Пробую (в несколько потоков): {dl_url}")
+                        chunk = await fast_download(session, dl_url, dl_headers, num_chunks=8)
+                        if chunk and len(chunk) > 50000:
+                            data = chunk
+                            print(f"[mp3party] ✅ Получен файл: {len(chunk) // 1024} KB")
+                            break
+                        elif chunk:
+                            print(f"[mp3party] ⚠️ Слишком маленький ({len(chunk)} байт), пробую следующий URL")
+                        else:
+                            print(f"[mp3party] ⚠️ Файл не получен")
+                    except Exception as dl_err:
+                        print(f"[mp3party] ⚠️ Ошибка загрузки: {dl_err}")
+
+                if not data or len(data) < 50000:
+                    raise RuntimeError(f"Не удалось скачать файл с mp3party (ID: {track_id_mp3})")
+
+                with open(output_path, "wb") as f:
+                    f.write(data)
+                print(f"[mp3party] ✅ Скачан по ссылке: {output_path.name} ({len(data) // 1024} KB)")
+            await send_status("downloading", 90)
+
+        elif is_direct_url and (url.lower().endswith(".mp3") or "mp3" in url.lower()):
             # Прямая ссылка на mp3 — скачиваем через aiohttp
             import aiohttp
             await send_status("downloading", 10)
@@ -477,8 +594,18 @@ async def download_by_url(track: Dict[str, Any], url: str, websocket: WebSocket)
         await send_status("tagging", 100)
         try:
             audio = MP3(str(output_path), ID3=ID3)
+        except HeaderNotFoundError:
+            # Файл не является валидным MP3 — возможно, скачалась HTML-страница
+            output_path.unlink(missing_ok=True)
+            raise RuntimeError(
+                "Скачанный файл не является MP3 (can't sync to MPEG frame). "
+                "Возможно, сервер вернул HTML вместо аудиофайла."
+            )
         except ID3NoHeaderError:
             audio = MP3(str(output_path))
+            audio.add_tags()
+
+        if audio.tags is None:
             audio.add_tags()
 
         audio.tags.add(TIT2(encoding=3, text=title))
@@ -486,15 +613,19 @@ async def download_by_url(track: Dict[str, Any], url: str, websocket: WebSocket)
         audio.tags.add(TALB(encoding=3, text=album))
 
         if cover_url:
-            try:
-                cover_data = urlopen(cover_url, timeout=15).read()
+            cover_data = _download_cover(cover_url)
+            if cover_data:
+                mime = "image/png" if cover_data[:4] == b'\x89PNG' else "image/jpeg"
                 audio.tags.add(APIC(
-                    encoding=3, mime="image/jpeg", type=3, desc="Cover", data=cover_data,
+                    encoding=3, mime=mime, type=3, desc="Cover", data=cover_data,
                 ))
-            except Exception:
-                pass
+                print(f"✅ Обложка вшита в '{title}'")
+            else:
+                print(f"⚠️ Обложка не вшита для '{title}' (не удалось скачать)")
+        else:
+            print(f"⚠️ cover_url пустой, обложка не будет вшита для '{title}'")
 
-        audio.save()
+        audio.save(v2_version=3)
 
         # Удаляем старый парашют-файл
         if parachute_path.exists():
