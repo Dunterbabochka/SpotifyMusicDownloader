@@ -378,7 +378,40 @@ async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int
         audio.tags.add(TPE1(encoding=3, text=artist))
         audio.tags.add(TALB(encoding=3, text=album))
 
-        # 3. Вшиваем обложку из Spotify
+        # 3. Вшиваем обложку из Spotify или Deezer
+        if not cover_url:
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                # 1. Пробуем Spotify OEmbed
+                if track_id and ("spotify:track:" in track_id or (len(track_id) == 22 and track_id.isalnum())):
+                    url_id = track_id if "spotify:track:" in track_id else f"spotify:track:{track_id}"
+                    try:
+                        print(f"🔄 Пробуем получить обложку через OEmbed как запасной вариант для {title}...")
+                        async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=10) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                cover_url = data.get("thumbnail_url", "")
+                    except Exception as e:
+                        print(f"⚠️ Ошибка fallback OEmbed: {e}")
+                
+                # 2. Если всё ещё нет обложки, ищем в Deezer API
+                if not cover_url:
+                    try:
+                        print(f"🔄 Пробуем получить обложку через Deezer API для {title}...")
+                        import urllib.parse
+                        query = f"{artist} {title}".strip()
+                        encoded_query = urllib.parse.quote(query)
+                        deezer_url = f"https://api.deezer.com/search?q={encoded_query}&limit=1"
+                        
+                        async with session.get(deezer_url, timeout=10) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                if data.get("data") and len(data["data"]) > 0:
+                                    album_data = data["data"][0].get("album", {})
+                                    cover_url = album_data.get("cover_xl") or album_data.get("cover_big") or album_data.get("cover", "")
+                    except Exception as e:
+                        print(f"⚠️ Ошибка fallback Deezer: {e}")
+
         if cover_url:
             cover_data = _download_cover(cover_url)
             if cover_data:
@@ -611,6 +644,37 @@ async def download_by_url(track: Dict[str, Any], url: str, websocket: WebSocket)
         audio.tags.add(TIT2(encoding=3, text=title))
         audio.tags.add(TPE1(encoding=3, text=artist))
         audio.tags.add(TALB(encoding=3, text=album))
+
+        if not cover_url:
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                if track_id and ("spotify:track:" in track_id or (len(track_id) == 22 and track_id.isalnum())):
+                    url_id = track_id if "spotify:track:" in track_id else f"spotify:track:{track_id}"
+                    try:
+                        print(f"🔄 Пробуем получить обложку через OEmbed как запасной вариант для {title}...")
+                        async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=10) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                cover_url = data.get("thumbnail_url", "")
+                    except Exception as e:
+                        print(f"⚠️ Ошибка fallback OEmbed: {e}")
+
+                if not cover_url:
+                    try:
+                        print(f"🔄 Пробуем получить обложку через Deezer API для {title}...")
+                        import urllib.parse
+                        query = f"{artist} {title}".strip()
+                        encoded_query = urllib.parse.quote(query)
+                        deezer_url = f"https://api.deezer.com/search?q={encoded_query}&limit=1"
+                        
+                        async with session.get(deezer_url, timeout=10) as resp:
+                            if resp.status == 200:
+                                data = await resp.json()
+                                if data.get("data") and len(data["data"]) > 0:
+                                    album_data = data["data"][0].get("album", {})
+                                    cover_url = album_data.get("cover_xl") or album_data.get("cover_big") or album_data.get("cover", "")
+                    except Exception as e:
+                        print(f"⚠️ Ошибка fallback Deezer: {e}")
 
         if cover_url:
             cover_data = _download_cover(cover_url)

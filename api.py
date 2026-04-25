@@ -97,22 +97,48 @@ async def api_fetch_playlist(req: PlaylistRequest):
                             t["cover_url"] = st_match.get("cover_url", "")
 
         # Дообогащаем обложки через OEmbed для всех треков (так как get_playlist_info не отдаёт album.images)
+        # Если Spotify ID отсутствует или OEmbed не сработал, используем Deezer API
         async def enrich_covers(track_list):
+            sem = asyncio.Semaphore(10)
             async def fetch_cover(session, t):
                 if t.get("cover_url"):
                     return
+                
                 tid = t.get("id", "")
+                
+                # 1. Пробуем Spotify OEmbed
                 if "spotify:track:" in tid or (len(tid) == 22 and tid.isalnum()):
                     url_id = tid if "spotify:track:" in tid else f"spotify:track:{tid}"
+                    async with sem:
+                        try:
+                            async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=10) as resp:
+                                if resp.status == 200:
+                                    data = await resp.json()
+                                    if data.get("thumbnail_url"):
+                                        t["cover_url"] = data["thumbnail_url"]
+                                        return
+                        except Exception:
+                            pass
+
+                # 2. Если обложки всё ещё нет (например, это треки Chosic после 100-го), ищем в Deezer API
+                async with sem:
                     try:
-                        async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=5) as resp:
+                        import urllib.parse
+                        query = f"{t.get('artist', '')} {t.get('title', '')}".strip()
+                        encoded_query = urllib.parse.quote(query)
+                        deezer_url = f"https://api.deezer.com/search?q={encoded_query}&limit=1"
+                        
+                        async with session.get(deezer_url, timeout=10) as resp:
                             if resp.status == 200:
                                 data = await resp.json()
-                                if data.get("thumbnail_url"):
-                                    t["cover_url"] = data["thumbnail_url"]
-                    except Exception:
-                        pass
-            
+                                if data.get("data") and len(data["data"]) > 0:
+                                    album = data["data"][0].get("album", {})
+                                    cover = album.get("cover_xl") or album.get("cover_big") or album.get("cover")
+                                    if cover:
+                                        t["cover_url"] = cover
+                    except Exception as e:
+                        print(f"⚠️ Ошибка Deezer fallback для {t.get('title')}: {e}")
+
             async with aiohttp.ClientSession() as session:
                 tasks = [fetch_cover(session, t) for t in track_list]
                 await asyncio.gather(*tasks)

@@ -11,6 +11,10 @@ let isDownloading = false;   // Флаг процесса скачивания
 let ws = null;               // WebSocket-соединение
 let parachuteWs = null;      // WebSocket для парашют-модалки
 
+// Таймер
+let downloadTimer = null;
+let downloadStartTime = 0;
+
 // ─── DOM-элементы ──────────────────────────────────────────────────────────
 const $url = document.getElementById('playlist-url');
 const $btnAnalyze = document.getElementById('btn-analyze');
@@ -25,6 +29,7 @@ const $bottomBar = document.getElementById('bottom-bar');
 const $btnDownload = document.getElementById('btn-download');
 const $btnDownloadText = document.getElementById('btn-download-text');
 const $progressText = document.getElementById('progress-text');
+const $timerText = document.getElementById('timer-text');
 const $globalProgressBar = document.getElementById('global-progress-bar');
 const $selectedCount = document.getElementById('selected-count');
 const $savePathLabel = document.getElementById('save-path-label');
@@ -172,6 +177,19 @@ function startDownload() {
     $globalProgressBar.style.width = '0%';
     $progressText.textContent = `0 / ${selectedTracks.length}`;
 
+    if ($timerText) {
+        $timerText.classList.remove('hidden');
+        $timerText.textContent = '00:00';
+        downloadStartTime = Date.now();
+        if (downloadTimer) clearInterval(downloadTimer);
+        downloadTimer = setInterval(() => {
+            const elapsed = Math.floor((Date.now() - downloadStartTime) / 1000);
+            const m = String(Math.floor(elapsed / 60)).padStart(2, '0');
+            const s = String(elapsed % 60).padStart(2, '0');
+            $timerText.textContent = `${m}:${s}`;
+        }, 1000);
+    }
+
     let completed = 0;
     const totalTracks = selectedTracks.length;
 
@@ -254,6 +272,14 @@ function onAllDone(totalTracks) {
         setTimeout(() => openParachuteModal(parachuteTracks), 600);
     } else {
         showToast(`✅ Все треки успешно сохранены в папку!`, 'success');
+        stopTimer();
+    }
+}
+
+function stopTimer() {
+    if (downloadTimer) {
+        clearInterval(downloadTimer);
+        downloadTimer = null;
     }
 }
 
@@ -532,6 +558,8 @@ function closeParachuteModal() {
         parachuteWs.close();
         parachuteWs = null;
     }
+    
+    stopTimer();
 }
 
 function connectParachuteWs() {
@@ -584,6 +612,7 @@ function connectParachuteWs() {
                     downloadedFiles[trackId].is_parachute = false;
                     if (msg.filename) downloadedFiles[trackId].filename = msg.filename;
                 }
+                checkAllParachutesDone();
                 break;
             case 'error':
                 $status.innerHTML = `<span class="text-red-300">❌ ${escapeHtml(msg.error || 'Ошибка')}</span>`;
@@ -595,6 +624,19 @@ function connectParachuteWs() {
     parachuteWs.onerror = () => {
         showToast('Ошибка подключения к серверу парашютов', 'error');
     };
+}
+
+function checkAllParachutesDone() {
+    const remaining = Object.values(downloadedFiles).filter(f => f.is_parachute).length;
+    if (remaining === 0) {
+        stopTimer();
+        showToast(`✅ Все парашюты успешно скачаны!`, 'success');
+        
+        // Автоматически закрываем модалку через небольшую паузу
+        setTimeout(() => {
+            closeParachuteModal();
+        }, 1500);
+    }
 }
 
 function setParachuteActionsDisabled(trackId, disabled) {
