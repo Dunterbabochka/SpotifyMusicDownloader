@@ -17,6 +17,7 @@
 
   <!-- Плашка с версией (Чтобы изменить, поменяй v2.0.0 в ссылке ниже) -->
   <img src="https://img.shields.io/badge/Версия-v2.2.0-5716a1?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Состояние-Неизвестно-c96500?style=flat-square" alt="Status">
     
 </div>
 
