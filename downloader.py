@@ -1,706 +1,743 @@
-"""
-downloader.py — Логика скачивания трека: поиск на YT/SC, теги ID3, обложка.
-"""
+"""Audio matching, downloading, validation and metadata pipeline."""
+
+from __future__ import annotations
 
 import asyncio
-import difflib
+import hashlib
+import logging
 import re
-import traceback
+import threading
+import uuid
 from pathlib import Path
-from typing import Dict, Any
-from urllib.request import urlopen
+from typing import Any
+from urllib.parse import urljoin, urlparse
 
-import yt_dlp
+import aiohttp
 from fastapi import WebSocket
-from mutagen.mp3 import MP3
-from mutagen.mp3 import HeaderNotFoundError
-from mutagen.id3 import ID3, TIT2, TPE1, TALB, APIC, ID3NoHeaderError
 
 import config
-from utils import sanitize_filename, sanitize_search_query
+from archive_store import DownloadArchive
+from audio_providers import (
+    DownloadCancelled,
+    YtDlpAudioProvider,
+    build_providers,
+)
+from lyrics_provider import find_lyrics
+from matching import FORBIDDEN_WORDS
+from media_utils import (
+    AudioValidationError,
+    atomic_finalize,
+    embed_mp3_metadata,
+    get_embedded_spotify_url,
+    validate_audio,
+)
+from models import (
+    AudioService,
+    CandidateInfo,
+    DownloadOutcome,
+    OverwriteMode,
+    TrackInfo,
+)
 from mp3party import fallback_download_mp3party, fast_download
+from utils import (
+    render_output_name,
+    unique_path,
+    validate_public_download_url,
+)
+
+logger = logging.getLogger(__name__)
+_PATH_LOCKS: dict[str, asyncio.Lock] = {}
+_PATH_LOCKS_GUARD = threading.Lock()
+MAX_DIRECT_DOWNLOAD_BYTES = 500 * 1024 * 1024
+LYRICS_TIMEOUT_SECONDS = 12
+COVER_TIMEOUT_SECONDS = 22
+TRUSTED_COVER_HOST_SUFFIXES = (
+    ".scdn.co",
+    ".spotifycdn.com",
+    ".dzcdn.net",
+)
 
 
-def _fix_spotify_cover_url(url: str) -> str:
-    """Исправляет нерабочие Spotify CDN URL на рабочий домен i.scdn.co."""
-    if not url:
-        return url
-    # image-cdn-fa.spotifycdn.com/image/... → i.scdn.co/image/...
-    url = re.sub(
-        r'https?://image-cdn-[a-z]+\.spotifycdn\.com/',
-        'https://i.scdn.co/',
-        url,
-    )
-    return url
+def _path_lock(path: Path) -> asyncio.Lock:
+    key = str(path.resolve()).casefold()
+    with _PATH_LOCKS_GUARD:
+        return _PATH_LOCKS.setdefault(key, asyncio.Lock())
 
 
-def _download_cover(url: str) -> bytes | None:
-    """Скачивает обложку, возвращает байты JPEG/PNG или None."""
-    url = _fix_spotify_cover_url(url)
-    if not url:
-        return None
-    print(f"🖼️ Скачиваем обложку: {url[:100]}")
+def _relative_filename(path: Path, output_dir: Path) -> str:
     try:
-        data = urlopen(url, timeout=15).read()
-    except Exception as e:
-        print(f"⚠️ Не удалось скачать обложку: {e}")
+        return path.resolve().relative_to(output_dir.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _write_lrc(audio_path: Path, lyrics: str) -> None:
+    if not lyrics:
+        return
+    destination = audio_path.with_suffix(".lrc")
+    temporary = destination.with_suffix(".lrc.tmp")
+    temporary.write_text(lyrics, encoding="utf-8")
+    temporary.replace(destination)
+
+
+async def _send_json(websocket: WebSocket, payload: dict[str, Any]) -> None:
+    try:
+        await websocket.send_json(payload)
+    except (RuntimeError, OSError):
+        logger.debug("WebSocket disconnected while sending status")
+
+
+def _validate_cover_url(url: str) -> str:
+    """Allow trusted artwork CDNs even when a VPN exposes fake-IP DNS."""
+    parsed = urlparse(str(url).strip())
+    host = (parsed.hostname or "").casefold().rstrip(".")
+    if (
+        parsed.scheme == "https"
+        and host
+        and any(
+            host == suffix[1:] or host.endswith(suffix) for suffix in TRUSTED_COVER_HOST_SUFFIXES
+        )
+    ):
+        return parsed.geturl()
+    return validate_public_download_url(url)
+
+
+async def _download_cover(url: str) -> bytes | None:
+    if not url:
         return None
-    # Валидация: JPEG начинается с FF D8, PNG с 89 50 4E 47
-    if data[:2] == b'\xff\xd8' or data[:4] == b'\x89PNG':
-        print(f"✅ Обложка загружена ({len(data) // 1024} KB)")
+    cache_path = (
+        config.CACHE_DIR / "covers" / f"{hashlib.sha256(url.encode('utf-8')).hexdigest()}.image"
+    )
+    try:
+        if cache_path.is_file():
+            data = cache_path.read_bytes()
+            if data[:2] == b"\xff\xd8" or data[:4] == b"\x89PNG":
+                return data
+    except OSError:
+        pass
+    try:
+        safe_url = await asyncio.to_thread(_validate_cover_url, url)
+    except ValueError as exc:
+        logger.warning("Rejected cover URL: %s", exc)
+        return None
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            current_url = safe_url
+            data = b""
+            for _ in range(5):
+                current_url = await asyncio.to_thread(_validate_cover_url, current_url)
+                async with session.get(current_url, allow_redirects=False) as response:
+                    if response.status in {301, 302, 303, 307, 308}:
+                        location = response.headers.get("Location")
+                        if not location:
+                            return None
+                        current_url = urljoin(current_url, location)
+                        continue
+                    if response.status != 200:
+                        return None
+                    if int(response.headers.get("Content-Length") or 0) > 10_000_000:
+                        return None
+                    data = await response.read()
+                    break
+            else:
+                return None
+    except (TimeoutError, aiohttp.ClientError):
+        logger.exception("Unable to download cover for %s", safe_url)
+        return None
+    if len(data) > 10_000_000:
+        return None
+    if data[:2] == b"\xff\xd8" or data[:4] == b"\x89PNG":
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_bytes(data)
+        except OSError:
+            logger.debug("Unable to cache cover %s", url)
         return data
-    print(f"⚠️ Скачанные данные не являются изображением ({len(data)} байт, начало: {data[:20]})")
     return None
 
 
-async def download_track(track: Dict[str, Any], websocket: WebSocket, index: int, services: list, use_parachute: bool = False):
-    """
-    Скачивает один трек с YouTube через yt-dlp,
-    прописывает ID3-теги и обложку из Spotify.
-    Отправляет прогресс по WebSocket.
-    """
-    track_id = track["id"]
-    title = track["title"]
-    artist = track["artist"]
-    album = track["album"]
-    cover_url = track["cover_url"]
-    isrc = track.get("isrc")
+async def _tag_and_validate(
+    path: Path,
+    track: TrackInfo,
+    *,
+    source_url: str = "",
+    strict_duration: bool = True,
+    embed_lyrics: bool = False,
+    generate_lrc: bool = False,
+    stage_callback=None,
+) -> dict[str, Any]:
+    async def set_stage(stage: str) -> None:
+        if stage_callback:
+            await stage_callback(stage, 100)
 
-    safe_name = sanitize_filename(f"{artist} - {title}")
-    output_path = config.DOWNLOADS_DIR / f"{safe_name}.mp3"
-
-    is_parachute_used = False
-
-    async def send_status(status: str, progress: float = 0, error: str = "", is_parachute: bool = False):
-        """Отправляет JSON-статус по WebSocket."""
+    await set_stage("validating")
+    target_duration = track.duration_ms / 1000
+    validation = await asyncio.to_thread(
+        validate_audio,
+        path,
+        target_duration,
+        strict_duration=strict_duration,
+    )
+    cover = None
+    if track.cover_url:
+        await set_stage("cover")
         try:
-            await websocket.send_json({
-                "track_id": track_id,
-                "index": index,
-                "status": status,
-                "progress": progress,
-                "filename": f"парашут/{safe_name}.mp3" if is_parachute else f"{safe_name}.mp3",
-                "error": error,
-                "is_parachute": is_parachute,
-            })
+            cover = await asyncio.wait_for(
+                _download_cover(track.cover_url),
+                timeout=COVER_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning("Cover lookup timed out for %s", track.title)
         except Exception:
-            pass
+            logger.exception("Cover lookup failed for %s", track.title)
+
+    lyrics = ""
+    if embed_lyrics:
+        await set_stage("lyrics")
+        try:
+            lyrics = await asyncio.wait_for(
+                find_lyrics(track),
+                timeout=LYRICS_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            logger.warning("Lyrics lookup timed out for %s", track.title)
+        except Exception:
+            logger.exception("Lyrics lookup failed for %s", track.title)
+
+    await set_stage("tagging")
+    await asyncio.to_thread(
+        embed_mp3_metadata,
+        path,
+        track,
+        cover,
+        source_url,
+        lyrics,
+    )
+    result = await asyncio.to_thread(
+        validate_audio,
+        path,
+        target_duration,
+        strict_duration=strict_duration,
+    ) | {"pre_tag": validation, "lyrics": bool(lyrics)}
+    if generate_lrc and lyrics and re.search(r"\[\d{2}:\d{2}[.:]\d{2,3}\]", lyrics):
+        result["lrc"] = lyrics
+    return result
+
+
+async def _wait_with_progress(
+    task: asyncio.Task[None],
+    send_status,
+    progress: dict[str, float],
+    cancel_event: threading.Event | None,
+) -> None:
+    while not task.done():
+        if cancel_event and cancel_event.is_set():
+            # The yt-dlp hook observes this flag and stops at the next progress event.
+            await send_status("cancelling", progress.get("value", 0))
+        else:
+            await send_status("downloading", progress.get("value", 0))
+        await asyncio.sleep(0.35)
+    await task
+
+
+async def download_track(
+    track: TrackInfo | dict[str, Any],
+    websocket: WebSocket,
+    index: int,
+    services: list[AudioService | str],
+    use_parachute: bool = False,
+    *,
+    output_dir: Path | None = None,
+    overwrite: OverwriteMode | str = OverwriteMode.SKIP,
+    output_template: str = "{artists} - {title}",
+    min_confidence: float = 62.0,
+    bitrate: str = "192",
+    embed_lyrics: bool = False,
+    generate_lrc: bool = False,
+    cancel_event: threading.Event | None = None,
+    job_id: str = "",
+) -> DownloadOutcome:
+    """Download one track through the configured provider chain."""
+    song = track if isinstance(track, TrackInfo) else TrackInfo.model_validate(track)
+    normalized_services = [AudioService(item) for item in services]
+    overwrite_mode = OverwriteMode(overwrite)
+    job_output = (output_dir or config.DOWNLOADS_DIR).resolve()
+    job_output.mkdir(parents=True, exist_ok=True)
+
+    safe_name = render_output_name(output_template, song)
+    normal_destination = job_output / f"{safe_name}.mp3"
+    archive = DownloadArchive(job_output)
+    archived_path = archive.find(song)
+    working_path: Path | None = None
+    destination = normal_destination
+    is_parachute = False
+    selected_candidate: CandidateInfo | None = None
+    selected_source = ""
+
+    async def send_status(
+        status: str,
+        progress: float = 0,
+        error: str = "",
+        *,
+        candidate: CandidateInfo | None = None,
+        filename: str = "",
+        skipped: bool = False,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "job_id": job_id,
+            "track_id": song.id,
+            "index": index,
+            "status": status,
+            "progress": progress,
+            "filename": filename,
+            "error": error,
+            "is_parachute": is_parachute,
+            "skipped": skipped,
+            "source": selected_source,
+        }
+        if candidate:
+            payload["candidate"] = candidate.model_dump(mode="json")
+        await _send_json(websocket, payload)
 
     try:
-        await send_status("searching")
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelled("Задание отменено.")
 
-        clean_title = sanitize_search_query(title)
-        clean_artist = sanitize_search_query(artist)
-        target_duration = track.get("duration_ms", 0) / 1000
-
-        # ═══ Определяем первого артиста для фоллбэков ═══
-        primary_artist = sanitize_search_query(artist.split(',')[0].strip())
-        has_multiple_artists = ',' in artist
-
-        # ═══ Поисковые запросы (цепочка - Часть 1: YouTube) ═══
-        search_plan_yt = []
-        if isrc and "yt" in services:
-            search_plan_yt.append((f'ytsearch1:"{isrc}"', False))
-        if "yt" in services:
-            search_plan_yt.append((f"ytsearch3:{clean_artist} - {clean_title} topic", True))
-            search_plan_yt.append((f"ytsearch3:{clean_artist} - {clean_title} official audio", True))
-            # Фоллбэк: поиск только по основному артисту (для мульти-артист треков)
-            if has_multiple_artists:
-                search_plan_yt.append((f"ytsearch3:{primary_artist} - {clean_title}", True))
-
-        # ═══ Поисковые запросы (цепочка - Часть 2: SoundCloud) ═══
-        search_plan_sc = []
-        if "sc" in services:
-            search_plan_sc.append((f"scsearch5:{clean_artist} - {clean_title}", True))
-            # Фоллбэк: поиск только по основному артисту
-            if has_multiple_artists:
-                search_plan_sc.append((f"scsearch5:{primary_artist} - {clean_title}", True))
-
-        bad_words = [
-            "slowed", "reverb",
-            "sped up", "spedup", "speed up", "speedup",
-            "remix", "mashup", "tiktok", "8d",
-            "bass boosted", "instrumental", "karaoke",
-            "type beat", "remake", "tutorial", "how", "was made", "vocals",
-        ]
-
-        last_progress = {"value": 0}
-
-        def progress_hook(d):
-            if d["status"] == "downloading":
-                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                downloaded = d.get("downloaded_bytes", 0)
-                if total > 0:
-                    pct = round((downloaded / total) * 100, 1)
-                    last_progress["value"] = pct
-
-        def match_filter_strict(info_dict):
-            """
-            Фильтрует видео по трём критериям:
-            1. Название: отклоняет slowed/reverb/remix и т.д.
-            2. Схожесть > 60% или содержит название/артиста.
-            3. Длительность: допуск ±8 секунд от Spotify-трека.
-            """
-            yt_title_raw = info_dict.get("title") or "Unknown"
-            yt_title = yt_title_raw.lower()
-            yt_duration = info_dict.get("duration")
-            spotify_title_lower = title.lower()
-
-            for word in bad_words:
-                if word in yt_title and word not in spotify_title_lower:
-                    msg = f"Отклонено: найдено слово '{word}'"
-                    print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
-                    return msg
-
-            # Используем оригинальный artist (с запятыми) для корректного разделения
-            all_artists = [a.strip().lower() for a in artist.split(',')]
-            primary_artist_lower = all_artists[0]
-            clean_t_lower = clean_title.lower()
-
-            # Проверяем наличие ЛЮБОГО артиста в заголовке видео
-            has_any_artist = any(a in yt_title for a in all_artists)
-            has_title = clean_t_lower in yt_title
-
-            # Считаем схожесть по нескольким вариантам
-            similarities = []
-            # Полное сравнение: "артист название"
-            similarities.append(difflib.SequenceMatcher(None, yt_title, f"{primary_artist_lower} {clean_t_lower}").ratio())
-            # Только название (важно для коротких треков типа "CRUNK")
-            similarities.append(difflib.SequenceMatcher(None, yt_title, clean_t_lower).ratio())
-            # Сравнение с форматом "артист - название"
-            similarities.append(difflib.SequenceMatcher(None, yt_title, f"{primary_artist_lower} - {clean_t_lower}").ratio())
-            # Для каждого артиста отдельно
-            for a in all_artists:
-                similarities.append(difflib.SequenceMatcher(None, yt_title, f"{a} {clean_t_lower}").ratio())
-            max_sim = max(similarities)
-
-            # Принимаем если: (любой артист + название в заголовке) ИЛИ (только название + схожесть >= 0.4) ИЛИ (схожесть >= 0.6)
-            title_match = has_title and max_sim >= 0.4
-            artist_title_match = has_any_artist and has_title
-            similarity_match = max_sim >= 0.6
-
-            if not (artist_title_match or title_match or similarity_match):
-                msg = f"Отклонено: низкая схожесть ({max_sim:.2f})"
-                print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}'")
-                return msg
-
-            if target_duration > 0 and yt_duration:
-                diff = abs(yt_duration - target_duration)
-                if diff > 8:
-                    msg = f"Отклонено: разница во времени {diff:.0f}с"
-                    print(f"[Фильтр] ❌ {msg} | Видео: '{yt_title_raw}' ({yt_duration:.0f}с), Оригинал ({target_duration:.0f}с)")
-                    return msg
-
-            dur_str = f"{yt_duration:.0f}с" if yt_duration else "?с"
-            print(f"[Фильтр] ✅ Принято: '{yt_title_raw}' ({dur_str}) [sim={max_sim:.2f}]")
-            return None
-
-        def get_ydl_opts(use_strict, custom_outtmpl=None):
-            import os
-            from pathlib import Path
-            current_dir = str(Path(__file__).resolve().parent)
-            if current_dir not in os.environ["PATH"]:
-                os.environ["PATH"] = current_dir + os.pathsep + os.environ["PATH"]
-
-            opts = {
-                "format": "bestaudio/best",
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "320",
-                }],
-                "outtmpl": custom_outtmpl or str(config.DOWNLOADS_DIR / f"{safe_name}.%(ext)s"),
-                "quiet": True,
-                "no_warnings": True,
-                "progress_hooks": [progress_hook],
-                "noplaylist": True,
-            }
-            if use_strict:
-                opts["match_filter"] = match_filter_strict
-            if config.COOKIES_FILE.exists():
-                opts["cookiefile"] = str(config.COOKIES_FILE)
-            return opts
-
-        if config.COOKIES_FILE.exists():
-            print(f"🍪 Используем куки из {config.COOKIES_FILE}")
-        else:
-            print("⚠️  Файл cookies.txt не найден, пробуем скачать анонимно")
-
-        loop = asyncio.get_event_loop()
-
-        def do_strict_search(plan):
-            """Выполнение строгого поиска по заданному плану."""
-            last_err = None
-            for query, use_strict in plan:
-                try:
-                    opts = get_ydl_opts(use_strict)
-                    with yt_dlp.YoutubeDL(opts) as ydl:
-                        strict_str = "Строгий" if use_strict else "Безусловный (ISRC)"
-                        print(f"🔍 Поиск ({strict_str}): {query}")
-                        info = ydl.extract_info(query, download=True)
-                        if not info:
-                            raise RuntimeError("yt-dlp вернул пустой результат")
-                        entries = info.get("entries", [info])
-                        if not entries or not entries[0]:
-                            raise RuntimeError(f"Все результаты отбракованы фильтром: {query}")
-                    if output_path.exists():
-                        if output_path.stat().st_size < 50000:
-                            output_path.unlink(missing_ok=True)
-                            raise RuntimeError("Скачанный файл пустой или повреждён (< 50KB)")
-                        print(f"✅ Скачан: {output_path.name}")
-                        return None
-                    else:
-                        raise FileNotFoundError(f"Файл {output_path.name} не был создан FFmpeg.")
-                except Exception as e:
-                    print(f"⚠️  Запрос '{query}' не сработал: {e}")
-                    last_err = e
-                    if output_path.exists():
-                        output_path.unlink(missing_ok=True)
-                    continue
-            return last_err
-
-        def do_parachutes():
-            """Этап 3: Слепые парашюты SC → YT (последняя инстанция yt-dlp)."""
-            last_err = None
-            if "sc" in services:
-                fallback_query_sc = f"scsearch1:{clean_title}"
-                try:
-                    print(f"🪂 Парашют SC (без фильтра): {fallback_query_sc}")
-                    opts_fallback = get_ydl_opts(use_strict=False, custom_outtmpl=str(output_path.with_suffix(".%(ext)s")))
-                    with yt_dlp.YoutubeDL(opts_fallback) as ydl:
-                        info = ydl.extract_info(fallback_query_sc, download=True)
-                        if not info:
-                            raise RuntimeError("Парашют SC: yt-dlp вернул пустой результат")
-                    if output_path.exists():
-                        if output_path.stat().st_size < 50000:
-                            output_path.unlink(missing_ok=True)
-                            raise RuntimeError("Парашют SC: файл пустой или повреждён (< 50KB)")
-                        print(f"✅ Скачан (парашют SC): {output_path.name}")
-                        return None
-                    else:
-                        raise FileNotFoundError(f"Парашют SC: файл {output_path.name} не создан.")
-                except Exception as e_fb:
-                    print(f"❌ Парашют SC тоже не сработал: {e_fb}")
-                    last_err = e_fb
-
-            if "yt" in services:
-                fallback_query = f"ytsearch1:{clean_artist} {clean_title}"
-                try:
-                    print(f"🪂 Парашют YT (без фильтра): {fallback_query}")
-                    opts_fallback = get_ydl_opts(use_strict=False, custom_outtmpl=str(output_path.with_suffix(".%(ext)s")))
-                    with yt_dlp.YoutubeDL(opts_fallback) as ydl:
-                        info = ydl.extract_info(fallback_query, download=True)
-                        if not info:
-                            raise RuntimeError("Парашют YT: yt-dlp вернул пустой результат")
-                    if output_path.exists():
-                        if output_path.stat().st_size < 50000:
-                            output_path.unlink(missing_ok=True)
-                            raise RuntimeError("Парашют YT: файл пустой или повреждён (< 50KB)")
-                        print(f"✅ Скачан (парашют YT): {output_path.name}")
-                        return None
-                    else:
-                        raise FileNotFoundError(f"Парашют YT: файл {output_path.name} не создан.")
-                except Exception as e_fb:
-                    print(f"❌ Парашют YT тоже не сработал: {e_fb}")
-                    last_err = e_fb
-
-            return last_err
-
-        await send_status("downloading", 0)
-
-        # ─── Этап 1: mp3party (Высший приоритет) ────────────────────────────
-        if not output_path.exists() and "mp3party" in services:
-            print("🌐 Пытаемся сначала найти оригинал на mp3party.net...")
-            await send_status("searching", 0)
-            mp3party_ok = await fallback_download_mp3party(
-                artist=artist,
-                title=title,
-                output_path=output_path,
-                target_duration=target_duration,
-                bad_words=bad_words,
-            )
-            if mp3party_ok:
-                print("✅ MP3Party нашёл трек, пропускаем YouTube, SoundCloud и парашюты.")
-
-        # ─── Этап 2: Строгий поиск YouTube ──────────────────────────────────
-        if not output_path.exists() and search_plan_yt:
-            strict_task_yt = loop.run_in_executor(None, do_strict_search, search_plan_yt)
-            while not strict_task_yt.done():
-                await asyncio.sleep(0.5)
-                await send_status("downloading", last_progress["value"])
-            ydl_result = await strict_task_yt
-                
-        # ─── Этап 3: Строгий поиск SoundCloud ───────────────────────────────
-        if not output_path.exists() and search_plan_sc:
-            print("🌐 Возвращаемся к поиску SoundCloud...")
-            strict_task_sc = loop.run_in_executor(None, do_strict_search, search_plan_sc)
-            while not strict_task_sc.done():
-                await asyncio.sleep(0.5)
-                await send_status("downloading", last_progress["value"])
-            ydl_result = await strict_task_sc
-
-        # ─── Этап 4: Слепые парашюты (если предыдущие этапы не помогли) ─────
-        if not output_path.exists():
-            if use_parachute:
-                parachute_dir = config.DOWNLOADS_DIR / "парашут"
-                parachute_dir.mkdir(exist_ok=True, parents=True)
-                output_path = parachute_dir / f"{safe_name}.mp3"
-                is_parachute_used = True
-
-                parachute_task = loop.run_in_executor(None, do_parachutes)
-                while not parachute_task.done():
-                    await asyncio.sleep(0.5)
-                    await send_status("downloading", last_progress["value"])
-                ydl_result = await parachute_task
+        # spotDL-style archive detection is more reliable than filename-only checks.
+        existing = archived_path or (destination if destination.exists() else None)
+        if existing and not archived_path and song.spotify_url:
+            embedded_url = await asyncio.to_thread(get_embedded_spotify_url, existing)
+            if embedded_url and embedded_url != song.spotify_url:
+                existing = None
+        if existing and overwrite_mode == OverwriteMode.SKIP:
+            try:
+                validation = await asyncio.to_thread(
+                    validate_audio, existing, song.duration_ms / 1000, strict_duration=False
+                )
+            except AudioValidationError:
+                existing = None
             else:
-                ydl_result = "Трек не найден (парашюты отключены)"
+                outcome = DownloadOutcome(
+                    track_id=song.id,
+                    status="done",
+                    filename=_relative_filename(existing, job_output),
+                    skipped=True,
+                    validation=validation,
+                )
+                await send_status(
+                    "done",
+                    100,
+                    filename=outcome.filename,
+                    skipped=True,
+                )
+                return outcome
 
-        # ─── Этап 4: Финал ──────────────────────────────────────────────────
-        if not output_path.exists():
-            raise RuntimeError(
-                f"Не удалось скачать трек '{title} - {artist}' ни по одному запросу. "
-                f"Последняя ошибка yt-dlp: {ydl_result}"
+        if existing and overwrite_mode == OverwriteMode.METADATA:
+            validation = await _tag_and_validate(
+                existing,
+                song,
+                strict_duration=False,
+                embed_lyrics=embed_lyrics,
+                generate_lrc=generate_lrc,
+                stage_callback=send_status,
             )
+            await asyncio.to_thread(_write_lrc, existing, validation.pop("lrc", ""))
+            outcome = DownloadOutcome(
+                track_id=song.id,
+                status="done",
+                filename=_relative_filename(existing, job_output),
+                skipped=True,
+                validation=validation,
+            )
+            archive.add(song, outcome, existing)
+            await send_status("done", 100, filename=outcome.filename, skipped=True)
+            return outcome
 
-        # 2. Тегирование — запись метаданных ID3
-        await send_status("tagging", 100, is_parachute=is_parachute_used)
+        if destination.exists() and overwrite_mode in {
+            OverwriteMode.SKIP,
+            OverwriteMode.COPY,
+        }:
+            destination = unique_path(destination)
 
-        try:
-            audio = MP3(str(output_path), ID3=ID3)
-        except ID3NoHeaderError:
-            audio = MP3(str(output_path))
-            audio.add_tags()
+        temporary_dir = job_output / ".smd-tmp"
+        temporary_dir.mkdir(parents=True, exist_ok=True)
+        working_path = temporary_dir / f"{safe_name}-{uuid.uuid4().hex}.mp3"
 
-        if audio.tags is None:
-            audio.add_tags()
+        async with _path_lock(destination):
+            await send_status("searching")
+            target_duration = song.duration_ms / 1000
 
-        audio.tags.add(TIT2(encoding=3, text=title))
-        audio.tags.add(TPE1(encoding=3, text=artist))
-        audio.tags.add(TALB(encoding=3, text=album))
-
-        # 3. Вшиваем обложку из Spotify или Deezer
-        if not cover_url:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                # 1. Пробуем Spotify OEmbed
-                if track_id and ("spotify:track:" in track_id or (len(track_id) == 22 and track_id.isalnum())):
-                    url_id = track_id if "spotify:track:" in track_id else f"spotify:track:{track_id}"
+            # MP3Party remains the first source because it can return a native MP3.
+            if AudioService.MP3PARTY in normalized_services:
+                mp3party_ok = await fallback_download_mp3party(
+                    artist=song.artist,
+                    title=song.title,
+                    output_path=working_path,
+                    target_duration=target_duration,
+                    bad_words=list(FORBIDDEN_WORDS),
+                )
+                if cancel_event and cancel_event.is_set():
+                    raise DownloadCancelled("Задание отменено.")
+                if mp3party_ok:
                     try:
-                        print(f"🔄 Пробуем получить обложку через OEmbed как запасной вариант для {title}...")
-                        async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=10) as resp:
-                            if resp.status == 200:
-                                data = await resp.json()
-                                cover_url = data.get("thumbnail_url", "")
-                    except Exception as e:
-                        print(f"⚠️ Ошибка fallback OEmbed: {e}")
-                
-                # 2. Если всё ещё нет обложки, ищем в Deezer API
-                if not cover_url:
-                    try:
-                        print(f"🔄 Пробуем получить обложку через Deezer API для {title}...")
-                        import urllib.parse
-                        query = f"{artist} {title}".strip()
-                        encoded_query = urllib.parse.quote(query)
-                        deezer_url = f"https://api.deezer.com/search?q={encoded_query}&limit=1"
-                        
-                        async with session.get(deezer_url, timeout=10) as resp:
-                            if resp.status == 200:
-                                data = await resp.json()
-                                if data.get("data") and len(data["data"]) > 0:
-                                    album_data = data["data"][0].get("album", {})
-                                    cover_url = album_data.get("cover_xl") or album_data.get("cover_big") or album_data.get("cover", "")
-                    except Exception as e:
-                        print(f"⚠️ Ошибка fallback Deezer: {e}")
+                        await asyncio.to_thread(
+                            validate_audio,
+                            working_path,
+                            target_duration,
+                            strict_duration=True,
+                        )
+                    except AudioValidationError as exc:
+                        logger.warning("Rejected MP3Party file for %s: %s", song.title, exc)
+                        working_path.unlink(missing_ok=True)
+                    else:
+                        selected_source = AudioService.MP3PARTY.value
+                        selected_candidate = CandidateInfo(
+                            source=selected_source,
+                            title=f"{song.artist} - {song.title}",
+                            artist=song.artist,
+                            duration=target_duration,
+                            verified=True,
+                            score=85,
+                            confidence="high",
+                        )
+                        await send_status("matched", candidate=selected_candidate)
 
-        if cover_url:
-            cover_data = _download_cover(cover_url)
-            if cover_data:
-                mime = "image/png" if cover_data[:4] == b'\x89PNG' else "image/jpeg"
-                audio.tags.add(APIC(
-                    encoding=3, mime=mime, type=3, desc="Cover", data=cover_data,
-                ))
-                print(f"✅ Обложка вшита в '{title}'")
-            else:
-                print(f"⚠️ Обложка не вшита для '{title}' (не удалось скачать)")
-        else:
-            print(f"⚠️ cover_url пустой, обложка не будет вшита для '{title}'")
+            providers = build_providers(normalized_services, bitrate)
+            low_confidence_candidates: list[tuple[YtDlpAudioProvider, CandidateInfo]] = []
 
-        audio.save(v2_version=3)
-        await send_status("done", 100, is_parachute=is_parachute_used)
-
-    except Exception as e:
-        error_msg = str(e)
-        print(f"❌ Ошибка при скачивании '{title} - {artist}': {error_msg}")
-        traceback.print_exc()
-        await send_status("error", 0, error=error_msg)
-
-
-async def download_by_url(track: Dict[str, Any], url: str, websocket: WebSocket):
-    """
-    Скачивает трек по указанной пользователем ссылке (YouTube, SoundCloud, прямой URL).
-    Сохраняет в основную папку, прописывает ID3-теги, удаляет старый парашют-файл.
-    """
-    track_id = track["id"]
-    title = track["title"]
-    artist = track["artist"]
-    album = track["album"]
-    cover_url = track.get("cover_url", "")
-
-    safe_name = sanitize_filename(f"{artist} - {title}")
-    output_path = config.DOWNLOADS_DIR / f"{safe_name}.mp3"
-    parachute_path = config.DOWNLOADS_DIR / "парашут" / f"{safe_name}.mp3"
-
-    async def send_status(status: str, progress: float = 0, error: str = ""):
-        try:
-            await websocket.send_json({
-                "track_id": track_id,
-                "status": status,
-                "progress": progress,
-                "error": error,
-                "filename": f"{safe_name}.mp3",
-            })
-        except Exception:
-            pass
-
-    try:
-        await send_status("downloading", 0)
-
-        import os
-        current_dir = str(Path(__file__).resolve().parent)
-        if current_dir not in os.environ["PATH"]:
-            os.environ["PATH"] = current_dir + os.pathsep + os.environ["PATH"]
-
-        # Проверяем, является ли URL ссылкой на mp3party.net
-        is_mp3party_url = "mp3party.net" in url.lower()
-
-        is_direct_url = not any(domain in url.lower() for domain in [
-            "youtube.com", "youtu.be", "soundcloud.com", "music.youtube.com",
-            "mp3party.net",
-        ])
-
-        loop = asyncio.get_event_loop()
-
-        if is_mp3party_url:
-            # Ссылка на mp3party.net — извлекаем ID трека и скачиваем с CDN
-            import aiohttp
-            mp3party_match = re.search(r'/music/(\d+)', url)
-            if not mp3party_match:
-                raise RuntimeError(f"Не удалось извлечь ID трека из mp3party URL: {url}")
-            track_id_mp3 = mp3party_match.group(1)
-            print(f"🌐 [mp3party] Скачивание по прямой ссылке, ID: {track_id_mp3}")
-
-            await send_status("downloading", 10)
-            headers = {
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                    "AppleWebKit/537.36 (KHTML, like Gecko) "
-                    "Chrome/125.0.0.0 Safari/537.36"
-                ),
-                "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
-            }
-
-            async with aiohttp.ClientSession() as session:
-                # Сначала «посещаем» страницу трека (для корректных cookie/referer)
-                track_page_url = f"https://mp3party.net/music/{track_id_mp3}"
-                try:
-                    async with session.get(track_page_url, headers=headers, timeout=15) as _:
-                        pass
-                except Exception:
-                    pass
-
-                dl_headers = {**headers, "Referer": "https://mp3party.net/"}
-                urls_to_try = [
-                    f"https://dl2.mp3party.net/online/{track_id_mp3}.mp3",
-                    f"https://dl2.mp3party.net/download/{track_id_mp3}",
-                ]
-
-                # Пробуем получить CDN URL через API
-                api_url = "https://mp3party.net/song_permissions/"
-                api_headers = {**headers, "Referer": track_page_url, "X-Requested-With": "XMLHttpRequest"}
-                try:
-                    async with session.post(api_url, headers=api_headers, json={"ids": [track_id_mp3]}, timeout=15) as api_resp:
-                        if api_resp.status == 200:
-                            api_data = await api_resp.json()
-                            if isinstance(api_data, dict):
-                                cdn_play = api_data.get("cdn_play_url")
-                                cdn_dl = api_data.get("cdn_download_url")
-                                if cdn_play:
-                                    urls_to_try.insert(0, cdn_play)
-                                if cdn_dl:
-                                    urls_to_try.append(cdn_dl)
-                except Exception as e:
-                    print(f"[mp3party] ⚠️ Ошибка API song_permissions: {e}")
-
-                urls_to_try = list(dict.fromkeys(urls_to_try))
-                data = None
-                for dl_url in urls_to_try:
-                    try:
-                        print(f"[mp3party] ⬇️  Пробую (в несколько потоков): {dl_url}")
-                        chunk = await fast_download(session, dl_url, dl_headers, num_chunks=8)
-                        if chunk and len(chunk) > 50000:
-                            data = chunk
-                            print(f"[mp3party] ✅ Получен файл: {len(chunk) // 1024} KB")
+            if not working_path.exists():
+                for provider in providers:
+                    if cancel_event and cancel_event.is_set():
+                        raise DownloadCancelled("Задание отменено.")
+                    await send_status("searching")
+                    candidates = await provider.candidates(song)
+                    low_confidence_candidates.extend(
+                        (provider, candidate) for candidate in candidates[:3]
+                    )
+                    accepted = [
+                        candidate for candidate in candidates if candidate.score >= min_confidence
+                    ]
+                    for candidate in accepted[:3]:
+                        selected_source = provider.service.value
+                        selected_candidate = candidate
+                        await send_status("matched", candidate=candidate)
+                        progress = {"value": 0.0}
+                        task = asyncio.create_task(
+                            provider.download(
+                                candidate,
+                                working_path,
+                                progress,
+                                cancel_event,
+                            )
+                        )
+                        try:
+                            await _wait_with_progress(task, send_status, progress, cancel_event)
+                            await asyncio.to_thread(
+                                validate_audio,
+                                working_path,
+                                target_duration,
+                                strict_duration=True,
+                            )
                             break
-                        elif chunk:
-                            print(f"[mp3party] ⚠️ Слишком маленький ({len(chunk)} байт), пробую следующий URL")
-                        else:
-                            print(f"[mp3party] ⚠️ Файл не получен")
-                    except Exception as dl_err:
-                        print(f"[mp3party] ⚠️ Ошибка загрузки: {dl_err}")
+                        except DownloadCancelled:
+                            raise
+                        except Exception as exc:
+                            logger.warning(
+                                "%s candidate failed for %s: %s",
+                                provider.name,
+                                song.title,
+                                exc,
+                            )
+                            working_path.unlink(missing_ok=True)
+                    if working_path.exists():
+                        break
 
-                if not data or len(data) < 50000:
-                    raise RuntimeError(f"Не удалось скачать файл с mp3party (ID: {track_id_mp3})")
+            if not working_path.exists() and use_parachute:
+                low_confidence_candidates.sort(key=lambda item: item[1].score, reverse=True)
+                for provider, candidate in low_confidence_candidates[:4]:
+                    if cancel_event and cancel_event.is_set():
+                        raise DownloadCancelled("Задание отменено.")
+                    is_parachute = True
+                    selected_source = provider.service.value
+                    selected_candidate = candidate
+                    await send_status("matched", candidate=candidate)
+                    progress = {"value": 0.0}
+                    task = asyncio.create_task(
+                        provider.download(
+                            candidate,
+                            working_path,
+                            progress,
+                            cancel_event,
+                        )
+                    )
+                    try:
+                        await _wait_with_progress(task, send_status, progress, cancel_event)
+                        await asyncio.to_thread(
+                            validate_audio,
+                            working_path,
+                            target_duration,
+                            strict_duration=False,
+                        )
+                        destination = job_output / "парашут" / destination.name
+                        break
+                    except DownloadCancelled:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Parachute candidate failed: %s", exc)
+                        working_path.unlink(missing_ok=True)
 
-                with open(output_path, "wb") as f:
-                    f.write(data)
-                print(f"[mp3party] ✅ Скачан по ссылке: {output_path.name} ({len(data) // 1024} KB)")
-            await send_status("downloading", 90)
+            if not working_path.exists():
+                best = low_confidence_candidates[0][1] if low_confidence_candidates else None
+                suffix = f" Лучший кандидат: {best.title} ({best.score:.0f}%)." if best else ""
+                raise LookupError(f"Подходящая аудиозапись не найдена.{suffix}")
 
-        elif is_direct_url and (url.lower().endswith(".mp3") or "mp3" in url.lower()):
-            # Прямая ссылка на mp3 — скачиваем через aiohttp
-            import aiohttp
-            await send_status("downloading", 10)
-            async with aiohttp.ClientSession() as session:
-                headers = {
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                        "AppleWebKit/537.36 (KHTML, like Gecko) "
-                        "Chrome/125.0.0.0 Safari/537.36"
-                    ),
-                }
-                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=120), allow_redirects=True) as resp:
-                    if resp.status != 200:
-                        raise RuntimeError(f"HTTP {resp.status} при скачивании файла")
-                    data = await resp.read()
-                    if len(data) < 50000:
-                        raise RuntimeError(f"Файл слишком маленький ({len(data)} байт)")
-                    with open(output_path, "wb") as f:
-                        f.write(data)
-            await send_status("downloading", 90)
-        else:
-            # YouTube / SoundCloud / другой сайт — yt-dlp
-            last_progress = {"value": 0}
-
-            def progress_hook(d):
-                if d["status"] == "downloading":
-                    total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-                    downloaded = d.get("downloaded_bytes", 0)
-                    if total > 0:
-                        last_progress["value"] = round((downloaded / total) * 100, 1)
-
-            opts = {
-                "format": "bestaudio/best",
-                "postprocessors": [{
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "mp3",
-                    "preferredquality": "320",
-                }],
-                "outtmpl": str(output_path.with_suffix(".%(ext)s")),
-                "quiet": True,
-                "no_warnings": True,
-                "progress_hooks": [progress_hook],
-                "noplaylist": True,
-            }
-            if config.COOKIES_FILE.exists():
-                opts["cookiefile"] = str(config.COOKIES_FILE)
-
-            def do_download():
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    info = ydl.extract_info(url, download=True)
-                    if not info:
-                        raise RuntimeError("yt-dlp вернул пустой результат")
-                return info
-
-            task = loop.run_in_executor(None, do_download)
-            while not task.done():
-                await asyncio.sleep(0.5)
-                await send_status("downloading", last_progress["value"])
-            await task
-
-        if not output_path.exists():
-            raise RuntimeError(f"Файл {output_path.name} не был создан")
-        if output_path.stat().st_size < 50000:
-            output_path.unlink(missing_ok=True)
-            raise RuntimeError("Скачанный файл пустой или повреждён (<50KB)")
-
-        # Тегирование ID3
-        await send_status("tagging", 100)
-        try:
-            audio = MP3(str(output_path), ID3=ID3)
-        except HeaderNotFoundError:
-            # Файл не является валидным MP3 — возможно, скачалась HTML-страница
-            output_path.unlink(missing_ok=True)
-            raise RuntimeError(
-                "Скачанный файл не является MP3 (can't sync to MPEG frame). "
-                "Возможно, сервер вернул HTML вместо аудиофайла."
+            if cancel_event and cancel_event.is_set():
+                raise DownloadCancelled("Задание отменено.")
+            validation = await _tag_and_validate(
+                working_path,
+                song,
+                source_url=selected_candidate.url if selected_candidate else "",
+                strict_duration=not is_parachute,
+                embed_lyrics=embed_lyrics,
+                generate_lrc=generate_lrc,
+                stage_callback=send_status,
             )
-        except ID3NoHeaderError:
-            audio = MP3(str(output_path))
-            audio.add_tags()
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists() and overwrite_mode == OverwriteMode.COPY:
+                destination = unique_path(destination)
+            await asyncio.to_thread(atomic_finalize, working_path, destination)
+            working_path = None
+            lrc_text = validation.pop("lrc", "")
+            await asyncio.to_thread(_write_lrc, destination, lrc_text)
+            if (
+                archived_path
+                and overwrite_mode == OverwriteMode.FORCE
+                and archived_path.resolve() != destination.resolve()
+            ):
+                archived_path.unlink(missing_ok=True)
 
-        if audio.tags is None:
-            audio.add_tags()
+            filename = _relative_filename(destination, job_output)
+            outcome = DownloadOutcome(
+                track_id=song.id,
+                status="done",
+                filename=filename,
+                is_parachute=is_parachute,
+                source=selected_source,
+                candidate=selected_candidate,
+                validation=validation,
+            )
+            archive.add(song, outcome, destination)
+            await send_status(
+                "done",
+                100,
+                candidate=selected_candidate,
+                filename=filename,
+            )
+            return outcome
+    except DownloadCancelled as exc:
+        outcome = DownloadOutcome(
+            track_id=song.id,
+            status="cancelled",
+            error=str(exc),
+        )
+        await send_status("cancelled", error=str(exc))
+        return outcome
+    except Exception as exc:
+        logger.exception("Track download failed: %s - %s", song.artist, song.title)
+        outcome = DownloadOutcome(
+            track_id=song.id,
+            status="error",
+            error=str(exc),
+            source=selected_source,
+            candidate=selected_candidate,
+        )
+        await send_status(
+            "error",
+            error=str(exc),
+            candidate=selected_candidate,
+        )
+        return outcome
+    finally:
+        if working_path:
+            working_path.unlink(missing_ok=True)
+            for sibling in working_path.parent.glob(f"{working_path.stem}.*"):
+                sibling.unlink(missing_ok=True)
 
-        audio.tags.add(TIT2(encoding=3, text=title))
-        audio.tags.add(TPE1(encoding=3, text=artist))
-        audio.tags.add(TALB(encoding=3, text=album))
 
-        if not cover_url:
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                if track_id and ("spotify:track:" in track_id or (len(track_id) == 22 and track_id.isalnum())):
-                    url_id = track_id if "spotify:track:" in track_id else f"spotify:track:{track_id}"
-                    try:
-                        print(f"🔄 Пробуем получить обложку через OEmbed как запасной вариант для {title}...")
-                        async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=10) as resp:
-                            if resp.status == 200:
-                                data = await resp.json()
-                                cover_url = data.get("thumbnail_url", "")
-                    except Exception as e:
-                        print(f"⚠️ Ошибка fallback OEmbed: {e}")
+async def _stream_direct_mp3(url: str, output_path: Path) -> None:
+    safe_url = await asyncio.to_thread(validate_public_download_url, url)
+    timeout = aiohttp.ClientTimeout(total=300)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
+        )
+    }
+    size = 0
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        current_url = safe_url
+        for _ in range(5):
+            current_url = await asyncio.to_thread(validate_public_download_url, current_url)
+            async with session.get(current_url, headers=headers, allow_redirects=False) as response:
+                if response.status in {301, 302, 303, 307, 308}:
+                    location = response.headers.get("Location")
+                    if not location:
+                        raise RuntimeError("Сервер вернул пустой redirect.")
+                    current_url = urljoin(current_url, location)
+                    continue
+                if response.status != 200:
+                    raise RuntimeError(f"HTTP {response.status} при скачивании файла.")
+                declared = int(response.headers.get("Content-Length") or 0)
+                if declared > MAX_DIRECT_DOWNLOAD_BYTES:
+                    raise RuntimeError("Файл превышает допустимый размер 500 МБ.")
+                with output_path.open("wb") as file:
+                    async for chunk in response.content.iter_chunked(256 * 1024):
+                        size += len(chunk)
+                        if size > MAX_DIRECT_DOWNLOAD_BYTES:
+                            raise RuntimeError("Файл превышает допустимый размер 500 МБ.")
+                        file.write(chunk)
+                return
+        raise RuntimeError("Слишком много перенаправлений.")
 
-                if not cover_url:
-                    try:
-                        print(f"🔄 Пробуем получить обложку через Deezer API для {title}...")
-                        import urllib.parse
-                        query = f"{artist} {title}".strip()
-                        encoded_query = urllib.parse.quote(query)
-                        deezer_url = f"https://api.deezer.com/search?q={encoded_query}&limit=1"
-                        
-                        async with session.get(deezer_url, timeout=10) as resp:
-                            if resp.status == 200:
-                                data = await resp.json()
-                                if data.get("data") and len(data["data"]) > 0:
-                                    album_data = data["data"][0].get("album", {})
-                                    cover_url = album_data.get("cover_xl") or album_data.get("cover_big") or album_data.get("cover", "")
-                    except Exception as e:
-                        print(f"⚠️ Ошибка fallback Deezer: {e}")
 
-        if cover_url:
-            cover_data = _download_cover(cover_url)
-            if cover_data:
-                mime = "image/png" if cover_data[:4] == b'\x89PNG' else "image/jpeg"
-                audio.tags.add(APIC(
-                    encoding=3, mime=mime, type=3, desc="Cover", data=cover_data,
-                ))
-                print(f"✅ Обложка вшита в '{title}'")
-            else:
-                print(f"⚠️ Обложка не вшита для '{title}' (не удалось скачать)")
+async def _download_mp3party_url(url: str, output_path: Path) -> None:
+    match = re.search(r"/music/(\d+)", url)
+    if not match:
+        raise ValueError("Не удалось извлечь ID из ссылки MP3Party.")
+    track_id = match.group(1)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 Chrome/125.0 Safari/537.36"
+        ),
+        "Referer": "https://mp3party.net/",
+    }
+    async with aiohttp.ClientSession() as session:
+        for candidate_url in (
+            f"https://dl2.mp3party.net/online/{track_id}.mp3",
+            f"https://dl2.mp3party.net/download/{track_id}",
+        ):
+            data = await fast_download(session, candidate_url, headers, num_chunks=8)
+            if data and len(data) > 50_000:
+                await asyncio.to_thread(output_path.write_bytes, data)
+                return
+    raise RuntimeError("MP3Party не вернул аудиофайл.")
+
+
+async def download_by_url(
+    track: TrackInfo | dict[str, Any],
+    url: str,
+    websocket: WebSocket,
+    *,
+    output_dir: Path | None = None,
+    overwrite: OverwriteMode | str = OverwriteMode.FORCE,
+    output_template: str = "{artists} - {title}",
+    job_id: str = "",
+    bitrate: str = "192",
+    embed_lyrics: bool = False,
+    generate_lrc: bool = False,
+) -> DownloadOutcome:
+    """Download a user-confirmed public URL and apply Spotify metadata."""
+    song = track if isinstance(track, TrackInfo) else TrackInfo.model_validate(track)
+    job_output = (output_dir or config.DOWNLOADS_DIR).resolve()
+    overwrite_mode = OverwriteMode(overwrite)
+    safe_name = render_output_name(output_template, song)
+    destination = job_output / f"{safe_name}.mp3"
+    if destination.exists() and overwrite_mode == OverwriteMode.COPY:
+        destination = unique_path(destination)
+    temporary_dir = job_output / ".smd-tmp"
+    temporary_dir.mkdir(parents=True, exist_ok=True)
+    working_path = temporary_dir / f"{safe_name}-{uuid.uuid4().hex}.mp3"
+
+    async def send(status: str, progress: float = 0, error: str = "") -> None:
+        await _send_json(
+            websocket,
+            {
+                "job_id": job_id,
+                "track_id": song.id,
+                "status": status,
+                "progress": progress,
+                "error": error,
+                "filename": _relative_filename(destination, job_output),
+                "is_parachute": False,
+                "source": "manual",
+            },
+        )
+
+    try:
+        safe_url = await asyncio.to_thread(validate_public_download_url, url)
+        await send("downloading", 0)
+        host = safe_url.casefold()
+        if "mp3party.net/music/" in host:
+            await _download_mp3party_url(safe_url, working_path)
+        elif safe_url.lower().split("?", 1)[0].endswith(".mp3"):
+            await _stream_direct_mp3(safe_url, working_path)
         else:
-            print(f"⚠️ cover_url пустой, обложка не будет вшита для '{title}'")
+            allowed_media_hosts = {
+                "youtube.com",
+                "www.youtube.com",
+                "music.youtube.com",
+                "youtu.be",
+                "soundcloud.com",
+                "www.soundcloud.com",
+            }
+            host_name = (urlparse(safe_url).hostname or "").casefold()
+            if host_name not in allowed_media_hosts:
+                raise ValueError(
+                    "Для произвольного сайта укажите прямую ссылку, оканчивающуюся на .mp3."
+                )
+            service = AudioService.SOUNDCLOUD if "soundcloud.com" in host else AudioService.YOUTUBE
+            provider = YtDlpAudioProvider(service, bitrate)
+            candidate = CandidateInfo(
+                source=service.value,
+                url=safe_url,
+                title=song.title,
+                artist=song.artist,
+                duration=song.duration_ms / 1000,
+                verified=True,
+                score=100,
+                confidence="high",
+            )
+            progress = {"value": 0.0}
+            task = asyncio.create_task(provider.download(candidate, working_path, progress))
+            await _wait_with_progress(task, send, progress, None)
 
-        audio.save(v2_version=3)
-
-        # Удаляем старый парашют-файл
-        if parachute_path.exists():
-            parachute_path.unlink(missing_ok=True)
-            print(f"🗑️ Удалён парашют-файл: {parachute_path.name}")
-
-        await send_status("done", 100)
-        print(f"✅ Скачан по ссылке: {output_path.name}")
-
-    except Exception as e:
-        error_msg = str(e)
-        print(f"❌ Ошибка при скачивании по ссылке '{title} - {artist}': {error_msg}")
-        traceback.print_exc()
-        await send_status("error", 0, error=error_msg)
+        validation = await _tag_and_validate(
+            working_path,
+            song,
+            source_url=safe_url,
+            strict_duration=False,
+            embed_lyrics=embed_lyrics,
+            generate_lrc=generate_lrc,
+            stage_callback=send,
+        )
+        await asyncio.to_thread(atomic_finalize, working_path, destination)
+        lrc_text = validation.pop("lrc", "")
+        await asyncio.to_thread(_write_lrc, destination, lrc_text)
+        parachute = job_output / "парашут" / destination.name
+        parachute.unlink(missing_ok=True)
+        outcome = DownloadOutcome(
+            track_id=song.id,
+            status="done",
+            filename=_relative_filename(destination, job_output),
+            source="manual",
+            validation=validation,
+        )
+        DownloadArchive(job_output).add(song, outcome, destination)
+        await send("done", 100)
+        return outcome
+    except Exception as exc:
+        logger.exception("Manual URL download failed for %s", song.title)
+        await send("error", error=str(exc))
+        return DownloadOutcome(
+            track_id=song.id,
+            status="error",
+            error=str(exc),
+            source="manual",
+        )
+    finally:
+        working_path.unlink(missing_ok=True)
+        for sibling in working_path.parent.glob(f"{working_path.stem}.*"):
+            sibling.unlink(missing_ok=True)

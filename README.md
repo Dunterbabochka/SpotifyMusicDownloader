@@ -1,102 +1,113 @@
-<div align="center">
+# Spotify Music Downloader
 
-  <!-- Логотипы (Используем надежный источник SimpleIcons) -->
-  <img src="https://cdn.simpleicons.org/spotify/1ED760" width="60" alt="Spotify Logo">
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.simpleicons.org/github/white">
-    <source media="(prefers-color-scheme: light)" srcset="https://cdn.simpleicons.org/github/black">
-    <img src="https://cdn.simpleicons.org/github/white" width="60" alt="GitHub Logo">
-  </picture>
+[![CI](https://github.com/Dunterbabochka/SpotifyMusicDownloader/actions/workflows/ci.yml/badge.svg)](https://github.com/Dunterbabochka/SpotifyMusicDownloader/actions/workflows/ci.yml)
 
-  <!-- Заголовок -->
-  <h1>🎶 Spotify Web Downloader</h1>
+Локальное веб-приложение, которое получает метаданные Spotify, находит
+подходящую аудиозапись во внешних источниках и сохраняет MP3 с обложкой и
+ID3-тегами.
 
-  <!-- Описание -->
-  <p><b>Лёгкий способ бесплатно скачать музыку со Spotify!</b> 🎧✨</p>
+> **Статус:** `v3.0.0-beta.1`. Это крупная переработка проекта. Перед большими
+> загрузками рекомендуется сначала проверить несколько треков и сохранить
+> исходный плейлист.
 
-  <!-- Плашка с версией (Чтобы изменить, поменяй v2.0.0 в ссылке ниже) -->
-  <img src="https://img.shields.io/badge/Версия-v2.2.0-5716a1?style=flat-square" alt="Version">
-  <img src="https://img.shields.io/badge/Состояние-Неизвестно-c96500?style=flat-square" alt="Status">
-    
-</div>
+> Приложение не извлекает аудиопоток Spotify. Spotify используется как источник
+> метаданных; аудио ищется на выбранных пользователем внешних сервисах.
 
-<br>
+## Возможности версии 3.0 Beta
 
-### 💻 Стек технологий
-<p>
-  <img src="https://img.shields.io/badge/Python-3776AB?style=for-the-badge&logo=python&logoColor=white" alt="Python">
-  <img src="https://img.shields.io/badge/Java-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white" alt="Java">
-  <img src="https://img.shields.io/badge/HTML5-E34F26?style=for-the-badge&logo=html5&logoColor=white" alt="HTML">
-</p>
+- треки, альбомы и плейлисты Spotify любого размера с пагинацией;
+- MP3Party, YouTube/YouTube Music и SoundCloud с цепочкой fallback;
+- скоринг совпадений по названию, исполнителям, длительности, альбому и
+  нежелательным модификаторам;
+- предварительный просмотр найденных совпадений;
+- изолированные задания, ограничение параллелизма, отмена и JSON-отчёт;
+- режим «парашют» и ручная ссылка для сложных треков;
+- временные файлы, проверка аудиоконтейнера и атомарное сохранение;
+- расширенные ID3-теги: исполнители, album artist, дата, номера трека/диска,
+  жанр, ISRC, Spotify URL и источник аудио;
+- опциональные тексты песен, синхронные `.lrc` и плейлисты `.m3u8`;
+- режимы дубликатов: пропустить, обновить теги, перезаписать, создать копию;
+- шаблоны имени файла и архив уже скачанных Spotify ID;
+- постоянный кэш метаданных и встроенная диагностика FFmpeg/Deno.
 
-### 🤖 Разработка и ИИ
-<p>
-  Код написан в среде <b>Antigravity</b> с использованием ИИ-ассистентов:<br><br>
-  <img src="https://img.shields.io/badge/Gemini%203.1-8E75B2?style=flat-square&logo=googlegemini&logoColor=white" alt="Gemini">
-  &nbsp;
-  <img src="https://img.shields.io/badge/Claude%20Opus%204.6-D97757?style=flat-square&logo=anthropic&logoColor=white" alt="Claude Opus">
-</p>
+## Установка
 
----
-## Нюансы
+Требуется Python 3.11–3.14.
 
-1. С недавнего времени для корректной работы программы требуется deno.exe.
-  - Ссылка на офф. [Github репозиторий](https://github.com/denoland/deno/)
-  - Ссылка на файл с [Google Drive](https://drive.google.com/file/d/1yFp8PP0etJw7YO6XVsTKasyD3BNbjm4l/view?usp=sharing)
-
-2. Так-же для корректной установки песен с Youtube Music можно поместить в папку с программой ваш cookie файл.
-(программа может работать и без него, но если сыпит ошибками - следует добавить)
-  - Ссылка на [расширения для Chrome](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc)
-    1. Заходите на Youtube
-    2. В расширении нажимаете "Export"
-    3. Переминуйте файл в "cookies.txt"
-    4. Поместите в папку с программой
-
-3. Для работы программы требуется запуск от имени администратора
-
-4. Для корректной работы программы требуется PROXY или VPN
-  - VPN или Proxy требуются только на моменте парсинга треков. После получения списка можно отключить VPN/PROXY для ускорения загрузки.
-  - Рекомендуется использовать Happ или подобные программы
-  - При некоторых PROXY или VPN сайт mp3party может работать некорректно или вообще не работать
-    - в таком случае поменяйте регион
-
-  (актуально для России на апрель 2026 года)
-## Функции
-
-- Установка плейлиста 100+ песен
-- Установка отдельной песни или альбома
-
-- Выбор сервиса для установки
-
-## Сервисы для поиска песен
-- MP3Party
-- SoundCloud
-- Youtube Music
-
-## Запуск
-
-1. Установите и распакуйте архив в любую папку
-
-2. Передийте в папку с проектом
-
-```bash
-  cd my-project
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
+Для преобразования аудио в MP3 установите
+[FFmpeg](https://ffmpeg.org/download.html) и добавьте его в `PATH` либо положите
+`ffmpeg.exe` рядом с `main.py`. Для части YouTube-видео полезен
+[Deno](https://deno.com/); `deno.exe` также можно положить рядом с программой.
 
-3. Установите зависимости
+Для YouTube Premium или при ограничениях YouTube экспортируйте cookies в
+Netscape-формате и сохраните как `cookies.txt` рядом с `main.py`. Этот файл уже
+исключён из Git.
 
-```bash
-  pip install -r requirements.txt
+```powershell
+python main.py
 ```
 
-4. Запустите прогу от имени администратора
+Затем откройте <http://localhost:8000>.
 
-```bash
-  python main.py
+Запуск от администратора **не требуется**. По умолчанию сервер слушает только
+`127.0.0.1` и недоступен другим устройствам сети.
+
+## Настройка через переменные окружения
+
+| Переменная | Назначение | Значение по умолчанию |
+|---|---|---|
+| `SMD_DOWNLOADS_DIR` | папка загрузок | `Desktop/SpotifyDownloads` или `Music/SpotifyDownloads` |
+| `SMD_DATA_DIR` | кэш и отчёты | системная папка данных приложения |
+| `SMD_COOKIES_FILE` | путь к cookies | `./cookies.txt` рядом с проектом |
+| `SMD_CONCURRENCY` | параллельные треки | `3` |
+| `SMD_MAX_TRACKS` | максимальное число треков в одном задании | `5000` |
+| `SMD_HOST` | адрес сервера | `127.0.0.1` |
+| `SMD_PORT` | порт | `8000` |
+| `SMD_LOG_LEVEL` | уровень журнала | `INFO` |
+
+Если вы намеренно меняете `SMD_HOST` на `0.0.0.0`, добавьте сетевую
+аутентификацию и ограничение доступа на уровне firewall/reverse proxy.
+
+## Тесты
+
+```powershell
+python -m pip install -e ".[dev]"
+pytest
 ```
 
-## Feedback
+Сетевые источники могут меняться независимо от проекта, поэтому основной набор
+тестов проверяет модели, безопасность путей, matching, задания и кэш без
+обращения к интернету.
 
-Если у вас возникли проблемы - напишите мне в Discord @dunter04ek
+## Известные ограничения Beta
+
+- MP3Party может возвращать HTTP 451 при использовании VPN или прокси;
+- YouTube, SoundCloud и другие внешние сервисы могут менять разметку и правила
+  доступа независимо от проекта;
+- автоматическое совпадение иногда требует ручной проверки для ремиксов,
+  перезаливов и clean/explicit-версий;
+- приложение рассчитано на локальный запуск одним пользователем и не содержит
+  учётных записей или сетевой аутентификации.
+
+## Ответственное использование
+
+Проект предназначен для личного использования с контентом, который пользователь
+имеет право загружать. Соблюдайте условия использования источников и применимое
+законодательство. Авторы проекта не размещают и не распространяют аудиофайлы.
+
+История изменений находится в [CHANGELOG.md](CHANGELOG.md), а рекомендации по
+сообщению об уязвимостях — в [SECURITY.md](SECURITY.md).
+
+## Благодарность spotDL
+
+Архитектура модели трека, скоринг совпадений, обработка дубликатов и часть
+подхода к метаданным вдохновлены
+[spotDL 4.5](https://github.com/spotDL/spotify-downloader), распространяемым по
+лицензии MIT. Код приложения остаётся самостоятельным и не импортирует
+случайную локальную папку `spotify-downloader-master`.

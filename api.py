@@ -1,308 +1,505 @@
-"""
-api.py — FastAPI-роуты и WebSocket-эндпоинты.
-"""
+"""Validated REST and WebSocket API for metadata and download jobs."""
+
+from __future__ import annotations
 
 import asyncio
-import random
-import traceback
-import tkinter as tk
+import hashlib
+import logging
+import platform
+import shutil
+import sys
 from pathlib import Path
-from tkinter import filedialog
+from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import WebSocket, WebSocketDisconnect, HTTPException
-from fastapi.responses import FileResponse
-from pydantic import BaseModel
 import aiohttp
+from fastapi import HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
+from pydantic import ValidationError
 
-from config import app
 import config
-from spotify_utils import fetch_playlist_tracks
-from chosic_scraper import fetch_playlist_tracks_chosic
-from downloader import download_track, download_by_url
+from audio_providers import preview_candidates, runtime_status
+from cache_store import PersistentTTLCache
+from config import app
+from downloader import download_by_url, download_track
+from jobs import JOB_MANAGER
+from models import (
+    DownloadOutcome,
+    DownloadRequest,
+    FetchMode,
+    ParachuteRequest,
+    PlaylistRequest,
+    PreviewRequest,
+    RetryAction,
+    TrackInfo,
+)
+from playlist_utils import create_m3u8
+from spotify_utils import SpotifyFetchError, fetch_playlist_tracks
+from utils import render_output_name, safe_child_path
+
+logger = logging.getLogger(__name__)
+PLAYLIST_CACHE = PersistentTTLCache(
+    config.CACHE_DIR / "playlists.json",
+    ttl_seconds=30 * 60,
+    max_items=100,
+)
 
 
-# ─── Pydantic-модели ────────────────────────────────────────────────────────
-
-class PlaylistRequest(BaseModel):
-    url: str
-    fetch_mode: str = "combo"
-
-
-class TrackInfo(BaseModel):
-    id: str
-    title: str
-    artist: str
-    album: str
-    cover_url: str
-    duration_ms: int
+def _fetch_with_chosic(url: str):
+    """Import Selenium only when the optional emergency fallback is used."""
+    try:
+        from chosic_scraper import fetch_playlist_tracks_chosic
+    except ImportError as exc:
+        raise RuntimeError(
+            "Для резервного режима Chosic установите selenium и webdriver-manager."
+        ) from exc
+    return fetch_playlist_tracks_chosic(url)
 
 
-# ─── REST-эндпоинты ─────────────────────────────────────────────────────────
+class LockedWebSocket:
+    """Serialize concurrent worker messages over one WebSocket."""
+
+    def __init__(self, websocket: WebSocket) -> None:
+        self.websocket = websocket
+        self._lock = asyncio.Lock()
+
+    async def send_json(self, data: Any) -> None:
+        async with self._lock:
+            await self.websocket.send_json(data)
+
+
+def _cache_key(request: PlaylistRequest) -> str:
+    raw = f"v3|{request.fetch_mode.value}|{request.url}".encode()
+    return hashlib.sha256(raw).hexdigest()
+
+
+async def _enrich_missing_covers(tracks: list[dict[str, Any]]) -> None:
+    semaphore = asyncio.Semaphore(8)
+    timeout = aiohttp.ClientTimeout(total=12)
+
+    async def fetch_cover(session: aiohttp.ClientSession, track: dict[str, Any]) -> None:
+        if track.get("cover_url"):
+            return
+        async with semaphore:
+            track_id = str(track.get("id") or "")
+            if len(track_id) == 22 and track_id.isalnum():
+                try:
+                    async with session.get(
+                        "https://open.spotify.com/oembed",
+                        params={"url": f"spotify:track:{track_id}"},
+                    ) as response:
+                        if response.status == 200:
+                            data = await response.json()
+                            if data.get("thumbnail_url"):
+                                track["cover_url"] = data["thumbnail_url"]
+                                return
+                except (TimeoutError, aiohttp.ClientError):
+                    pass
+
+            query = f"{track.get('artist', '')} {track.get('title', '')}".strip()
+            try:
+                async with session.get(
+                    "https://api.deezer.com/search",
+                    params={"q": query, "limit": 1},
+                ) as response:
+                    if response.status != 200:
+                        return
+                    data = await response.json()
+                    items = data.get("data") or []
+                    if items:
+                        album = items[0].get("album") or {}
+                        track["cover_url"] = (
+                            album.get("cover_xl")
+                            or album.get("cover_big")
+                            or album.get("cover")
+                            or ""
+                        )
+            except (TimeoutError, aiohttp.ClientError):
+                logger.debug("Cover enrichment failed for %s", query)
+
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        await asyncio.gather(*(fetch_cover(session, track) for track in tracks))
+
 
 @app.post("/api/fetch_playlist")
-async def api_fetch_playlist(req: PlaylistRequest):
-    """Анализирует плейлист Spotify и возвращает список треков."""
-    if req.fetch_mode == "spotifyscraper":
-        playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks(req.url)
-    elif req.fetch_mode == "chosic":
-        playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks_chosic(req.url)
-    else:  # "combo"
-        is_single_track = "/track/" in req.url
+async def api_fetch_playlist(request: PlaylistRequest) -> dict[str, Any]:
+    """Fetch a full Spotify track/album/playlist with a persistent TTL cache."""
+    key = _cache_key(request)
+    if not request.refresh:
+        cached = PLAYLIST_CACHE.get(key)
+        if isinstance(cached, dict):
+            return {**cached, "cached": True}
 
-        if is_single_track:
-            # Одиночный трек — Chosic не нужен, SpotifyScraper справляется сам
-            playlist_name, playlist_image, playlist_owner, tracks = fetch_playlist_tracks(req.url)
+    try:
+        if request.fetch_mode == FetchMode.CHOSIC:
+            if "/playlist/" not in request.url:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Chosic поддерживает только ссылки на плейлисты.",
+                )
+            result = await asyncio.to_thread(_fetch_with_chosic, request.url)
         else:
-            # Плейлист — берём метаданные + обложки из SpotifyScraper, треки из Chosic
-            spotify_tracks = []
+            # The paginated Spotify client is now the normal and combo path.
+            # Chosic remains an emergency fallback instead of a mandatory browser.
             try:
-                playlist_name, playlist_image, playlist_owner, spotify_tracks = fetch_playlist_tracks(req.url)
-            except Exception:
-                playlist_name, playlist_image, playlist_owner = "Spotify Playlist", "", "Unknown"
-
-            try:
-                _, _, _, tracks = fetch_playlist_tracks_chosic(req.url)
-            except Exception as e:
-                # Если Chosic упал (ChromeDriver и т.д.), используем треки из SpotifyScraper
-                print(f"⚠️ Chosic не сработал, используем SpotifyScraper: {e}")
-                if spotify_tracks:
-                    tracks = spotify_tracks
-                else:
+                result = await asyncio.to_thread(fetch_playlist_tracks, request.url)
+            except SpotifyFetchError:
+                if request.fetch_mode != FetchMode.COMBO or "/playlist/" not in request.url:
                     raise
+                logger.warning("Spotify failed; using Chosic fallback")
+                result = await asyncio.to_thread(_fetch_with_chosic, request.url)
+    except HTTPException:
+        raise
+    except SpotifyFetchError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Playlist fetch failed")
+        raise HTTPException(
+            status_code=502,
+            detail=f"Не удалось получить данные плейлиста: {exc}",
+        ) from exc
 
-            # Мержим cover_url и id из SpotifyScraper в треки Chosic (у Chosic нет обложек и ID)
-            if spotify_tracks and tracks is not spotify_tracks:
-                spotify_map = {}
-                for st in spotify_tracks:
-                    key = (st["title"].lower().strip(), st["artist"].lower().strip())
-                    spotify_map[key] = st
-                    title_key = st["title"].lower().strip()
-                    if title_key not in spotify_map:
-                        spotify_map[title_key] = st
-
-                for t in tracks:
-                    st_match = None
-                    key = (t["title"].lower().strip(), t["artist"].lower().strip())
-                    if key in spotify_map:
-                        st_match = spotify_map[key]
-                    else:
-                        title_key = t["title"].lower().strip()
-                        if title_key in spotify_map:
-                            st_match = spotify_map[title_key]
-                            
-                    if st_match:
-                        if "chosic_track_" in t.get("id", ""):
-                            t["id"] = st_match.get("id", t["id"])
-                        if not t.get("cover_url"):
-                            t["cover_url"] = st_match.get("cover_url", "")
-
-        # Дообогащаем обложки через OEmbed для всех треков (так как get_playlist_info не отдаёт album.images)
-        # Если Spotify ID отсутствует или OEmbed не сработал, используем Deezer API
-        async def enrich_covers(track_list):
-            sem = asyncio.Semaphore(10)
-            async def fetch_cover(session, t):
-                if t.get("cover_url"):
-                    return
-                
-                tid = t.get("id", "")
-                
-                # 1. Пробуем Spotify OEmbed
-                if "spotify:track:" in tid or (len(tid) == 22 and tid.isalnum()):
-                    url_id = tid if "spotify:track:" in tid else f"spotify:track:{tid}"
-                    async with sem:
-                        try:
-                            async with session.get(f"https://open.spotify.com/oembed?url={url_id}", timeout=10) as resp:
-                                if resp.status == 200:
-                                    data = await resp.json()
-                                    if data.get("thumbnail_url"):
-                                        t["cover_url"] = data["thumbnail_url"]
-                                        return
-                        except Exception:
-                            pass
-
-                # 2. Если обложки всё ещё нет (например, это треки Chosic после 100-го), ищем в Deezer API
-                async with sem:
-                    try:
-                        import urllib.parse
-                        query = f"{t.get('artist', '')} {t.get('title', '')}".strip()
-                        encoded_query = urllib.parse.quote(query)
-                        deezer_url = f"https://api.deezer.com/search?q={encoded_query}&limit=1"
-                        
-                        async with session.get(deezer_url, timeout=10) as resp:
-                            if resp.status == 200:
-                                data = await resp.json()
-                                if data.get("data") and len(data["data"]) > 0:
-                                    album = data["data"][0].get("album", {})
-                                    cover = album.get("cover_xl") or album.get("cover_big") or album.get("cover")
-                                    if cover:
-                                        t["cover_url"] = cover
-                    except Exception as e:
-                        print(f"⚠️ Ошибка Deezer fallback для {t.get('title')}: {e}")
-
-            async with aiohttp.ClientSession() as session:
-                tasks = [fetch_cover(session, t) for t in track_list]
-                await asyncio.gather(*tasks)
-
-        await enrich_covers(tracks)
-
-    return {
+    playlist_name, playlist_image, playlist_owner, tracks = result
+    await _enrich_missing_covers(tracks)
+    response = {
         "playlist_name": playlist_name,
         "playlist_image": playlist_image,
         "playlist_owner": playlist_owner,
         "total_tracks": len(tracks),
         "tracks": tracks,
+        "cached": False,
     }
+    PLAYLIST_CACHE.set(key, response)
+    return response
+
+
+@app.post("/api/preview_matches")
+async def api_preview_matches(request: PreviewRequest) -> dict[str, Any]:
+    """Preview ranked audio matches before committing to a download."""
+    semaphore = asyncio.Semaphore(3)
+
+    async def preview(track: TrackInfo) -> dict[str, Any]:
+        async with semaphore:
+            candidates = await preview_candidates(track, request.services)
+            return {
+                "track_id": track.id,
+                "candidates": [candidate.model_dump(mode="json") for candidate in candidates],
+            }
+
+    matches = await asyncio.gather(*(preview(track) for track in request.tracks))
+    return {"matches": matches}
 
 
 @app.get("/api/download_file/{filename:path}")
-async def api_download_file(filename: str):
-    """Отдаёт скачанный mp3-файл."""
-    file_path = config.DOWNLOADS_DIR / filename
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail="Файл не найден.")
+async def api_download_file(
+    filename: str,
+    job_id: str = Query(default="", max_length=64),
+) -> FileResponse:
+    """Return only a validated MP3 contained in the selected job directory."""
+    base = config.DOWNLOADS_DIR
+    if job_id:
+        job = JOB_MANAGER.get(job_id)
+        if not job:
+            raise HTTPException(status_code=404, detail="Задание не найдено.")
+        base = job.output_dir
+    try:
+        path = safe_child_path(base, filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not path.is_file() or path.suffix.casefold() != ".mp3":
+        raise HTTPException(status_code=404, detail="MP3-файл не найден.")
     return FileResponse(
-        path=str(file_path),
-        filename=filename,
+        path=str(path),
+        filename=path.name,
         media_type="audio/mpeg",
     )
 
 
 @app.post("/api/select_folder")
-async def api_select_folder():
-    """Вызывает системное окно выбора папки и сохраняет путь."""
+async def api_select_folder() -> dict[str, str]:
+    """Open the local native directory picker for future jobs."""
 
-    loop = asyncio.get_event_loop()
+    def select_dir() -> str:
+        import tkinter as tk
+        from tkinter import filedialog
 
-    def select_dir():
         root = tk.Tk()
-        root.withdraw()
-        root.attributes('-topmost', True)
-        folder_path = filedialog.askdirectory(title="Выберите папку для сохранения музыки")
-        root.destroy()
-        return folder_path
-
-    selected_folder = await loop.run_in_executor(None, select_dir)
-
-    if selected_folder:
-        config.DOWNLOADS_DIR = Path(selected_folder)
-        config.DOWNLOADS_DIR.mkdir(exist_ok=True, parents=True)
-        return {"status": "success", "folder": str(config.DOWNLOADS_DIR)}
-    else:
-        return {"status": "cancelled", "folder": str(config.DOWNLOADS_DIR)}
-
-
-# ─── WebSocket ───────────────────────────────────────────────────────────────
-
-@app.websocket("/ws/download")
-async def ws_download(websocket: WebSocket):
-    """
-    WebSocket для скачивания треков.
-    Клиент отправляет JSON: { "tracks": [...], "services": [...] }
-    Сервер отвечает статусами для каждого трека в реальном времени.
-    """
-    await websocket.accept()
+        try:
+            root.withdraw()
+            root.attributes("-topmost", True)
+            return filedialog.askdirectory(title="Выберите папку для сохранения музыки")
+        finally:
+            root.destroy()
 
     try:
-        data = await websocket.receive_json()
-        tracks = data.get("tracks", [])
-        services = data.get("services", ["yt", "sc", "mp3party"])
-        use_parachute = data.get("use_parachute", True)
+        selected = await asyncio.to_thread(select_dir)
+    except Exception as exc:
+        logger.exception("Native folder picker failed")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Не удалось открыть выбор папки: {exc}",
+        ) from exc
+    if selected:
+        directory = config.set_downloads_dir(Path(selected))
+        return {"status": "success", "folder": str(directory)}
+    return {"status": "cancelled", "folder": str(config.DOWNLOADS_DIR)}
 
-        if not tracks:
-            await websocket.send_json({"error": "Список треков пуст."})
-            await websocket.close()
+
+@app.get("/api/system")
+async def api_system_status() -> dict[str, Any]:
+    """Return runtime diagnostics without exposing secrets."""
+    return {
+        "python": sys.version.split()[0],
+        "platform": platform.platform(),
+        **runtime_status(),
+        "chrome": shutil.which("chrome") or shutil.which("msedge"),
+        "version": app.version,
+    }
+
+
+@app.get("/api/jobs/{job_id}")
+async def api_job_status(job_id: str) -> dict[str, Any]:
+    job = JOB_MANAGER.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задание не найдено.")
+    return job.report()
+
+
+@app.post("/api/jobs/{job_id}/cancel")
+async def api_cancel_job(job_id: str) -> dict[str, Any]:
+    job = JOB_MANAGER.cancel(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задание не найдено.")
+    return job.summary()
+
+
+@app.get("/api/jobs/{job_id}/report")
+async def api_download_report(job_id: str) -> FileResponse:
+    job = JOB_MANAGER.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Задание не найдено.")
+    path = job.save_report(config.REPORTS_DIR)
+    return FileResponse(
+        str(path),
+        filename=f"spotify-download-report-{job_id}.json",
+        media_type="application/json",
+    )
+
+
+def _origin_allowed(websocket: WebSocket) -> bool:
+    origin = websocket.headers.get("origin")
+    if not origin:
+        return True
+    parsed = urlparse(origin)
+    return parsed.scheme in {"http", "https"} and parsed.hostname in {
+        "127.0.0.1",
+        "localhost",
+        "::1",
+    }
+
+
+@app.websocket("/ws/download")
+async def ws_download(websocket: WebSocket) -> None:
+    """Run an isolated, cancellable download job."""
+    if not _origin_allowed(websocket):
+        await websocket.close(code=1008, reason="Origin is not allowed")
+        return
+    await websocket.accept()
+    locked = LockedWebSocket(websocket)
+    job = None
+    monitor_task: asyncio.Task[None] | None = None
+
+    try:
+        try:
+            request = DownloadRequest.model_validate(await websocket.receive_json())
+        except ValidationError as exc:
+            await locked.send_json({"error": "Некорректное задание.", "details": exc.errors()})
+            await websocket.close(code=1008)
             return
 
-        semaphore = asyncio.Semaphore(3)
+        output_snapshot = config.DOWNLOADS_DIR.resolve()
+        job = JOB_MANAGER.create(output_snapshot, len(request.tracks))
+        job.start()
+        await locked.send_json({"status": "job_started", **job.summary()})
 
-        async def worker(track_data, i):
+        async def monitor_client() -> None:
+            try:
+                while True:
+                    message = await websocket.receive_json()
+                    if message.get("action") == "cancel":
+                        job.cancel()
+            except WebSocketDisconnect:
+                job.cancel()
+            except RuntimeError:
+                job.cancel()
+
+        monitor_task = asyncio.create_task(monitor_client())
+        semaphore = asyncio.Semaphore(config.MAX_CONCURRENT_DOWNLOADS)
+        processed_indices: set[int] = set()
+        results_by_index: dict[int, DownloadOutcome] = {}
+
+        async def worker(track: TrackInfo, index: int) -> None:
             async with semaphore:
-                delay = random.uniform(1, 3)
-                await asyncio.sleep(delay)
-                await download_track(track_data, websocket, i, services, use_parachute)
+                if job.cancel_event.is_set():
+                    return
+                outcome = await download_track(
+                    track,
+                    locked,  # type: ignore[arg-type]
+                    index,
+                    request.services,
+                    request.use_parachute,
+                    output_dir=job.output_dir,
+                    overwrite=request.overwrite,
+                    output_template=request.output_template,
+                    min_confidence=request.min_confidence,
+                    bitrate=request.bitrate.value,
+                    embed_lyrics=request.embed_lyrics,
+                    generate_lrc=request.generate_lrc,
+                    cancel_event=job.cancel_event,
+                    job_id=job.id,
+                )
+                job.record(outcome)
+                results_by_index[index] = outcome
+                processed_indices.add(index)
+                job.add_event(
+                    {
+                        "track_id": track.id,
+                        "status": outcome.status,
+                        "error": outcome.error,
+                    }
+                )
 
-        tasks = [worker(track, i) for i, track in enumerate(tracks)]
-        await asyncio.gather(*tasks)
-
-        await websocket.send_json({"status": "all_done", "total": len(tracks)})
-
+        await asyncio.gather(*(worker(track, index) for index, track in enumerate(request.tracks)))
+        if job.cancel_event.is_set():
+            for index, track in enumerate(request.tracks):
+                if index not in processed_indices:
+                    job.record(
+                        DownloadOutcome(
+                            track_id=track.id,
+                            status="cancelled",
+                            error="Задание отменено до начала загрузки.",
+                        )
+                    )
+        m3u_filename = ""
+        if request.create_m3u:
+            ordered = [
+                (track, results_by_index[index])
+                for index, track in enumerate(request.tracks)
+                if index in results_by_index
+            ]
+            playlist_name = request.tracks[0].playlist_name or "Spotify Playlist"
+            m3u = await asyncio.to_thread(
+                create_m3u8,
+                job.output_dir,
+                playlist_name,
+                ordered,
+            )
+            if m3u:
+                m3u_filename = m3u.name
+                job.add_event({"status": "m3u_created", "filename": m3u.name})
+        job.finish()
+        job.save_report(config.REPORTS_DIR)
+        await locked.send_json(
+            {
+                "status": "all_done",
+                **job.summary(),
+                "m3u_filename": m3u_filename,
+            }
+        )
     except WebSocketDisconnect:
-        print("🔌 WebSocket отключён клиентом.")
-    except Exception as e:
-        print(f"❌ Ошибка WebSocket: {e}")
-        traceback.print_exc()
+        if job:
+            job.cancel()
+    except Exception as exc:
+        logger.exception("Download WebSocket failed")
+        if job:
+            job.cancel()
         try:
-            await websocket.send_json({"error": str(e)})
+            await locked.send_json({"error": str(exc)})
         except Exception:
             pass
+    finally:
+        if monitor_task:
+            monitor_task.cancel()
+            await asyncio.gather(monitor_task, return_exceptions=True)
 
 
 @app.websocket("/ws/parachute")
-async def ws_parachute(websocket: WebSocket):
-    """
-    WebSocket для управления парашют-треками.
-    Принимает JSON-сообщения:
-      - {"action": "retry", "track": {...}, "services": [...], "custom_artist": "...", "custom_title": "..."}
-      - {"action": "download_url", "track": {...}, "url": "..."}
-    """
+async def ws_parachute(websocket: WebSocket) -> None:
+    """Retry a low-confidence match or use an explicit public URL."""
+    if not _origin_allowed(websocket):
+        await websocket.close(code=1008, reason="Origin is not allowed")
+        return
     await websocket.accept()
+    locked = LockedWebSocket(websocket)
 
     try:
         while True:
-            data = await websocket.receive_json()
-            action = data.get("action")
-            track = data.get("track")
-
-            if not track:
-                await websocket.send_json({"error": "Данные трека отсутствуют."})
+            try:
+                request = ParachuteRequest.model_validate(await websocket.receive_json())
+            except ValidationError as exc:
+                await locked.send_json({"error": "Некорректные данные.", "details": exc.errors()})
                 continue
 
-            if action == "retry":
-                # Повторный поиск — с возможной подменой artist/title
-                custom_artist = data.get("custom_artist", "").strip()
-                custom_title = data.get("custom_title", "").strip()
-                services = data.get("services", ["yt", "sc", "mp3party"])
+            output_dir = config.DOWNLOADS_DIR
+            if request.job_id:
+                job = JOB_MANAGER.get(request.job_id)
+                if job:
+                    output_dir = job.output_dir
 
-                # Создаём модифицированную копию трека
-                retry_track = dict(track)
-                if custom_artist:
-                    retry_track["artist"] = custom_artist
-                if custom_title:
-                    retry_track["title"] = custom_title
+            track = request.track.model_copy(deep=True)
+            if request.custom_artist.strip():
+                track.artist = request.custom_artist.strip()
+                track.artists = [part.strip() for part in track.artist.split(",") if part.strip()]
+            if request.custom_title.strip():
+                track.title = request.custom_title.strip()
 
-                # Удаляем старый парашют-файл перед повторным поиском
-                from utils import sanitize_filename
-                old_safe = sanitize_filename(f"{track['artist']} - {track['title']}")
-                old_parachute = config.DOWNLOADS_DIR / "парашут" / f"{old_safe}.mp3"
-                if old_parachute.exists():
-                    old_parachute.unlink(missing_ok=True)
-                    print(f"🗑️ Удалён старый парашют-файл: {old_parachute.name}")
-
-                # Скачиваем без парашюта (use_parachute=False)
-                await download_track(retry_track, websocket, 0, services, use_parachute=False)
-
-            elif action == "download_url":
-                url = data.get("url", "").strip()
-                if not url:
-                    await websocket.send_json({
-                        "track_id": track.get("id"),
-                        "status": "error",
-                        "progress": 0,
-                        "error": "URL не указан.",
-                    })
-                    continue
-
-                await download_by_url(track, url, websocket)
-
+            if request.action == RetryAction.RETRY:
+                outcome = await download_track(
+                    track,
+                    locked,  # type: ignore[arg-type]
+                    0,
+                    request.services,
+                    False,
+                    output_dir=output_dir,
+                    overwrite=request.overwrite,
+                    output_template=request.output_template,
+                    job_id=request.job_id,
+                    bitrate=request.bitrate.value,
+                    embed_lyrics=request.embed_lyrics,
+                    generate_lrc=request.generate_lrc,
+                )
             else:
-                await websocket.send_json({"error": f"Неизвестное действие: {action}"})
+                if not request.url.strip():
+                    await locked.send_json(
+                        {
+                            "track_id": track.id,
+                            "status": "error",
+                            "error": "URL не указан.",
+                        }
+                    )
+                    continue
+                outcome = await download_by_url(
+                    track,
+                    request.url,
+                    locked,  # type: ignore[arg-type]
+                    output_dir=output_dir,
+                    overwrite=request.overwrite,
+                    output_template=request.output_template,
+                    job_id=request.job_id,
+                    bitrate=request.bitrate.value,
+                    embed_lyrics=request.embed_lyrics,
+                    generate_lrc=request.generate_lrc,
+                )
 
+            if outcome.status == "done":
+                old_name = render_output_name(request.output_template, request.track)
+                old_parachute = output_dir / "парашут" / f"{old_name}.mp3"
+                old_parachute.unlink(missing_ok=True)
     except WebSocketDisconnect:
-        print("🔌 Parachute WebSocket отключён клиентом.")
-    except Exception as e:
-        print(f"❌ Ошибка Parachute WebSocket: {e}")
-        traceback.print_exc()
+        logger.info("Parachute WebSocket disconnected")
+    except Exception as exc:
+        logger.exception("Parachute WebSocket failed")
         try:
-            await websocket.send_json({"error": str(e)})
+            await locked.send_json({"error": str(exc)})
         except Exception:
             pass
