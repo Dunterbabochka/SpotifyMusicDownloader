@@ -10,6 +10,7 @@ let downloadedFiles = {};    // { track_id: { filename, is_parachute } }
 let isDownloading = false;   // Флаг процесса скачивания
 let ws = null;               // WebSocket-соединение
 let parachuteWs = null;      // WebSocket для парашют-модалки
+let currentJobId = null;     // ID изолированного задания на сервере
 
 // Таймер
 let downloadTimer = null;
@@ -33,6 +34,9 @@ const $timerText = document.getElementById('timer-text');
 const $globalProgressBar = document.getElementById('global-progress-bar');
 const $selectedCount = document.getElementById('selected-count');
 const $savePathLabel = document.getElementById('save-path-label');
+const $btnCancel = document.getElementById('btn-cancel');
+const $btnPreview = document.getElementById('btn-preview');
+const $downloadReport = document.getElementById('download-report');
 
 // ─── Анализ плейлиста ──────────────────────────────────────────────────────
 
@@ -127,7 +131,7 @@ function renderTracks(tracks) {
             <span class="text-xs text-white/30 w-6 text-right flex-shrink-0">${index + 1}</span>
 
             <!-- Обложка -->
-            <img src="${track.cover_url || ''}" alt=""
+            <img src="${escapeAttribute(safeImageUrl(track.cover_url))}" alt=""
                  class="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-white/5"
                  onerror="this.style.display='none'">
 
@@ -148,7 +152,7 @@ function renderTracks(tracks) {
             <span class="text-xs text-white/30 flex-shrink-0 w-10 text-right">${duration}</span>
 
             <!-- Статус -->
-            <div id="status-${track.id}" class="flex-shrink-0 w-28 flex items-center justify-end">
+            <div id="status-${track.id}" class="flex-shrink-0 w-36 flex items-center justify-end">
                 <!-- Здесь будет статус скачивания -->
             </div>
 
@@ -172,8 +176,15 @@ function startDownload() {
     }
 
     isDownloading = true;
+    currentJobId = null;
     $btnDownload.disabled = true;
     $btnDownloadText.textContent = 'Скачивание...';
+    if ($btnCancel) {
+        $btnCancel.disabled = false;
+        $btnCancel.classList.remove('hidden');
+    }
+    if ($btnPreview) $btnPreview.disabled = true;
+    if ($downloadReport) $downloadReport.classList.add('hidden');
     $globalProgressBar.style.width = '0%';
     $progressText.textContent = `0 / ${selectedTracks.length}`;
 
@@ -196,6 +207,14 @@ function startDownload() {
     const selectedServices = Array.from(document.querySelectorAll('.service-cb:checked')).map(cb => cb.value);
     const cbParachute = document.getElementById('cb-parachute');
     const parachuteChecked = cbParachute ? cbParachute.checked : false;
+    const overwrite = document.getElementById('overwrite-mode')?.value || 'skip';
+    const outputTemplate = document.getElementById('output-template')?.value.trim() || '{artists} - {title}';
+    const minConfidence = Number(document.getElementById('min-confidence')?.value || 62);
+    const bitrate = document.getElementById('audio-bitrate')?.value || '192';
+    const embedLyrics = document.getElementById('cb-lyrics')?.checked || false;
+    const generateLrc = document.getElementById('cb-lrc')?.checked || false;
+    const createM3u = document.getElementById('cb-m3u')?.checked || false;
+    saveSettings();
 
     // WebSocket подключение
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -203,22 +222,38 @@ function startDownload() {
 
     ws.onopen = () => {
         // Отправляем список треков
-        ws.send(JSON.stringify({ tracks: selectedTracks, services: selectedServices, use_parachute: parachuteChecked }));
+        ws.send(JSON.stringify({
+            tracks: selectedTracks,
+            services: selectedServices,
+            use_parachute: parachuteChecked,
+            overwrite: overwrite,
+            output_template: outputTemplate,
+            min_confidence: minConfidence,
+            bitrate: bitrate,
+            embed_lyrics: embedLyrics || generateLrc,
+            generate_lrc: generateLrc,
+            create_m3u: createM3u,
+        }));
     };
 
     ws.onmessage = (event) => {
         const msg = JSON.parse(event.data);
 
+        if (msg.status === 'job_started') {
+            currentJobId = msg.job_id;
+            return;
+        }
+
         // Финальное сообщение — все скачано
         if (msg.status === 'all_done') {
-            onAllDone(totalTracks);
+            onAllDone(msg);
             return;
         }
 
         // Глобальная ошибка
         if (msg.error && !msg.track_id) {
             showToast(`Ошибка: ${msg.error}`, 'error');
-            onAllDone(totalTracks);
+            onAllDone({ total: totalTracks, failed: totalTracks, success: 0 });
             return;
         }
 
@@ -226,37 +261,59 @@ function startDownload() {
         const trackId = msg.track_id;
         if (!trackId) return;
 
-        updateTrackStatus(trackId, msg.status, msg.progress, msg.error, msg.filename, msg.is_parachute);
+        updateTrackStatus(
+            trackId,
+            msg.status,
+            msg.progress,
+            msg.error,
+            msg.filename,
+            msg.is_parachute,
+            msg.candidate,
+            msg.source
+        );
 
         // Обновляем глобальный прогресс
-        if (msg.status === 'done' || msg.status === 'error') {
+        if (msg.status === 'done' || msg.status === 'error' || msg.status === 'cancelled') {
             completed++;
             const pct = Math.round((completed / totalTracks) * 100);
             $globalProgressBar.style.width = `${pct}%`;
             $progressText.textContent = `${completed} / ${totalTracks}`;
 
             if (msg.status === 'done' && msg.filename) {
-                downloadedFiles[trackId] = { filename: msg.filename, is_parachute: msg.is_parachute };
+                downloadedFiles[trackId] = {
+                    filename: msg.filename,
+                    is_parachute: msg.is_parachute,
+                    source: msg.source || msg.candidate?.source || '',
+                };
             }
         }
     };
 
     ws.onerror = () => {
         showToast('Ошибка WebSocket-соединения', 'error');
-        onAllDone(totalTracks);
+        onAllDone({ total: totalTracks, failed: totalTracks, success: 0 });
     };
 
     ws.onclose = () => {
         if (isDownloading) {
-            onAllDone(totalTracks);
+            onAllDone({ total: totalTracks, failed: totalTracks, success: 0 });
         }
     };
 }
 
-function onAllDone(totalTracks) {
+function onAllDone(summary = {}) {
     isDownloading = false;
     $btnDownload.disabled = false;
     $btnDownloadText.textContent = 'Скачать выбранные';
+    if ($btnCancel) $btnCancel.classList.add('hidden');
+    if ($btnPreview) $btnPreview.disabled = false;
+    stopTimer();
+
+    if (summary.job_id) currentJobId = summary.job_id;
+    if (currentJobId && $downloadReport) {
+        $downloadReport.href = `/api/jobs/${encodeURIComponent(currentJobId)}/report`;
+        $downloadReport.classList.remove('hidden');
+    }
 
     // Собираем парашют-треки
     const parachuteTracks = [];
@@ -270,10 +327,37 @@ function onAllDone(totalTracks) {
     if (parachuteTracks.length > 0) {
         showToast(`Скачивание завершено. ${parachuteTracks.length} трек(ов) попали в «парашют» 🪂`, 'warning');
         setTimeout(() => openParachuteModal(parachuteTracks), 600);
-    } else {
-        showToast(`✅ Все треки успешно сохранены в папку!`, 'success');
-        stopTimer();
     }
+    if ((summary.failed || 0) > 0) {
+        showToast(
+            `Завершено: успешно ${summary.success || 0}, ошибок ${summary.failed || 0}.`,
+            'error'
+        );
+    } else if ((summary.cancelled || 0) > 0 || summary.status === 'cancelled') {
+        showToast('Задание отменено.', 'warning');
+    } else if (parachuteTracks.length === 0) {
+        const skipped = summary.skipped ? `, пропущено ${summary.skipped}` : '';
+        showToast(`✅ Успешно сохранено ${summary.success ?? summary.total ?? 0}${skipped}`, 'success');
+    }
+    if (summary.m3u_filename) {
+        showToast(`Плейлист создан: ${summary.m3u_filename}`, 'info');
+    }
+}
+
+async function cancelDownload() {
+    if (!isDownloading) return;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ action: 'cancel' }));
+    }
+    if (currentJobId) {
+        try {
+            await fetch(`/api/jobs/${encodeURIComponent(currentJobId)}/cancel`, { method: 'POST' });
+        } catch (_) {
+            // WebSocket cancellation above is the primary path.
+        }
+    }
+    if ($btnCancel) $btnCancel.disabled = true;
+    showToast('Отмена запрошена — текущий сетевой фрагмент может завершиться.', 'warning');
 }
 
 function stopTimer() {
@@ -285,7 +369,16 @@ function stopTimer() {
 
 // ─── Обновление UI статуса трека ───────────────────────────────────────────
 
-function updateTrackStatus(trackId, status, progress, error, filename, is_parachute) {
+function updateTrackStatus(
+    trackId,
+    status,
+    progress,
+    error,
+    filename,
+    is_parachute,
+    candidate = null,
+    source = ''
+) {
     const $status = document.getElementById(`status-${trackId}`);
     const $progressContainer = document.getElementById(`progress-container-${trackId}`);
     const $progressBar = document.getElementById(`progress-bar-${trackId}`);
@@ -297,29 +390,69 @@ function updateTrackStatus(trackId, status, progress, error, filename, is_parach
         case 'searching':
             $status.innerHTML = `<span class="status-badge bg-blue-500/20 text-blue-300">🔍 Поиск...</span>`;
             if ($progressContainer) $progressContainer.classList.remove('hidden');
-            $progressBar.style.width = '0%';
-            $progressBar.classList.remove('error');
+            if ($progressBar) {
+                $progressBar.style.width = '0%';
+                $progressBar.classList.remove('error');
+            }
             break;
 
         case 'downloading':
             const pct = Math.round(progress || 0);
             $status.innerHTML = `<span class="status-badge bg-yellow-500/15 text-yellow-300">⬇ ${pct}%</span>`;
-            $progressBar.style.width = `${pct}%`;
+            if ($progressBar) $progressBar.style.width = `${pct}%`;
+            break;
+
+        case 'matched':
+            const score = candidate?.score != null ? ` ${Math.round(candidate.score)}%` : '';
+            const matchedSource = candidate?.source ? candidate.source.toUpperCase() : 'источник';
+            $status.innerHTML = `<span class="status-badge bg-cyan-500/15 text-cyan-300" title="${escapeAttribute(candidate?.title || '')}">🎯 ${escapeHtml(matchedSource)}${score}</span>`;
+            break;
+
+        case 'cancelling':
+            $status.innerHTML = `<span class="status-badge bg-orange-500/15 text-orange-300">Отмена…</span>`;
+            break;
+
+        case 'cancelled':
+            $status.innerHTML = `<span class="status-badge bg-white/10 text-white/50">Отменено</span>`;
+            if ($progressBar) {
+                $progressBar.style.width = '100%';
+                $progressBar.classList.add('error');
+            }
             break;
 
         case 'tagging':
             $status.innerHTML = `<span class="status-badge bg-purple-500/20 text-purple-300">🏷 Теги...</span>`;
-            $progressBar.style.width = '100%';
+            if ($progressBar) $progressBar.style.width = '100%';
+            break;
+
+        case 'validating':
+            $status.innerHTML = `<span class="status-badge bg-sky-500/20 text-sky-300">✓ Проверка...</span>`;
+            if ($progressBar) $progressBar.style.width = '100%';
+            break;
+
+        case 'cover':
+            $status.innerHTML = `<span class="status-badge bg-violet-500/20 text-violet-300">▣ Обложка...</span>`;
+            if ($progressBar) $progressBar.style.width = '100%';
+            break;
+
+        case 'lyrics':
+            $status.innerHTML = `<span class="status-badge bg-fuchsia-500/20 text-fuchsia-300">♫ Текст...</span>`;
+            if ($progressBar) $progressBar.style.width = '100%';
             break;
 
         case 'done':
             const parachuteIcon = is_parachute ? ' <span title="Скачан \'парашут\'">🪂</span>' : '';
-            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ Готово${parachuteIcon}</span>`;
-            $progressBar.style.width = '100%';
+            const finalSource = sourceLabel(source || candidate?.source || '');
+            const sourceBadge = finalSource
+                ? `<span class="text-[10px] text-white/40 ml-1" title="${escapeAttribute(candidate?.title || '')}">${escapeHtml(finalSource)}</span>`
+                : '';
+            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ Готово${parachuteIcon}</span>${sourceBadge}`;
+            if ($progressBar) $progressBar.style.width = '100%';
             if (filename) {
                 const encodedFilename = filename.split('/').map(encodeURIComponent).join('/');
+                const jobQuery = currentJobId ? `?job_id=${encodeURIComponent(currentJobId)}` : '';
                 $downloadBtn.innerHTML = `
-                    <a href="/api/download_file/${encodedFilename}" download
+                    <a href="/api/download_file/${encodedFilename}${jobQuery}" download
                        class="text-spotify-light hover:text-white transition" title="Скачать файл">
                         <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
                             <path stroke-linecap="round" stroke-linejoin="round"
@@ -332,8 +465,10 @@ function updateTrackStatus(trackId, status, progress, error, filename, is_parach
 
         case 'error':
             $status.innerHTML = `<span class="status-badge bg-red-500/20 text-red-300" title="${escapeHtml(error || '')}">✗ Ошибка</span>`;
-            $progressBar.style.width = '100%';
-            $progressBar.classList.add('error');
+            if ($progressBar) {
+                $progressBar.style.width = '100%';
+                $progressBar.classList.add('error');
+            }
             break;
     }
 }
@@ -359,6 +494,62 @@ function getSelectedTracks() {
         selectedIds.add(cb.dataset.trackId);
     });
     return allTracks.filter(t => selectedIds.has(t.id));
+}
+
+async function previewMatches() {
+    if (isDownloading) return;
+    const tracks = getSelectedTracks();
+    if (!tracks.length) {
+        showToast('Выберите хотя бы один трек', 'warning');
+        return;
+    }
+    if (tracks.length > 50) {
+        showToast('Предпросмотр ограничен 50 треками за один запрос.', 'warning');
+        return;
+    }
+    const services = Array.from(document.querySelectorAll('.service-cb:checked'))
+        .map(cb => cb.value)
+        .filter(value => value === 'yt' || value === 'sc');
+    if (!services.length) {
+        showToast('Для предпросмотра выберите YouTube или SoundCloud.', 'warning');
+        return;
+    }
+
+    $btnPreview.disabled = true;
+    tracks.forEach(track => updateTrackStatus(track.id, 'searching', 0));
+    try {
+        const response = await fetch('/api/preview_matches', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ tracks, services }),
+        });
+        if (!response.ok) {
+            const body = await response.json();
+            throw new Error(body.detail || 'Предпросмотр не удался');
+        }
+        const data = await response.json();
+        let uncertain = 0;
+        for (const result of data.matches) {
+            const best = result.candidates?.[0];
+            if (best) {
+                if (best.score < 68) uncertain++;
+                updateTrackStatus(result.track_id, 'matched', 0, '', '', false, best);
+            } else {
+                uncertain++;
+                updateTrackStatus(result.track_id, 'error', 0, 'Совпадений не найдено');
+            }
+        }
+        showToast(
+            uncertain
+                ? `Проверка завершена: сомнительных совпадений ${uncertain}. Их можно снять с загрузки.`
+                : 'Все проверенные совпадения выглядят уверенно.',
+            uncertain ? 'warning' : 'success'
+        );
+    } catch (error) {
+        showToast(`Ошибка предпросмотра: ${error.message}`, 'error');
+    } finally {
+        $btnPreview.disabled = false;
+    }
 }
 
 // ─── Выбор папки для сохранения ──────────────────────────────────────────────
@@ -401,9 +592,37 @@ function hideError() {
 }
 
 function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
+    return String(text ?? '')
+        .replaceAll('&', '&amp;')
+        .replaceAll('<', '&lt;')
+        .replaceAll('>', '&gt;')
+        .replaceAll('"', '&quot;')
+        .replaceAll("'", '&#039;');
+}
+
+function escapeAttribute(text) {
+    return escapeHtml(text);
+}
+
+function safeImageUrl(url) {
+    try {
+        const parsed = new URL(String(url || ''), window.location.origin);
+        return parsed.protocol === 'https:' || parsed.origin === window.location.origin
+            ? parsed.href
+            : '';
+    } catch (_) {
+        return '';
+    }
+}
+
+function sourceLabel(source) {
+    const labels = {
+        yt: 'YT Music',
+        sc: 'SoundCloud',
+        mp3party: 'MP3Party',
+        manual: 'Ссылка',
+    };
+    return labels[String(source || '').toLowerCase()] || String(source || '');
 }
 
 // ─── Тост-уведомления ──────────────────────────────────────────────────────
@@ -482,7 +701,7 @@ function openParachuteModal(tracks) {
 
         item.innerHTML = `
             <div class="flex items-center gap-3">
-                <img src="${track.cover_url || ''}" alt=""
+                <img src="${escapeAttribute(safeImageUrl(track.cover_url))}" alt=""
                      class="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-white/5"
                      onerror="this.style.display='none'">
                 <div class="flex-1 min-w-0">
@@ -596,6 +815,15 @@ function connectParachuteWs() {
             case 'tagging':
                 $status.innerHTML = '<span class="text-purple-300">🏷 Запись тегов...</span>';
                 break;
+            case 'validating':
+                $status.innerHTML = '<span class="text-sky-300">✓ Проверка файла...</span>';
+                break;
+            case 'cover':
+                $status.innerHTML = '<span class="text-violet-300">▣ Загрузка обложки...</span>';
+                break;
+            case 'lyrics':
+                $status.innerHTML = '<span class="text-fuchsia-300">♫ Поиск текста...</span>';
+                break;
             case 'done':
                 $status.innerHTML = '<span class="text-green-300">✅ Успешно скачан!</span>';
                 if ($badge) $badge.innerHTML = '<span class="status-badge bg-green-500/20 text-green-300">✓ Готово</span>';
@@ -606,7 +834,16 @@ function connectParachuteWs() {
                 if ($customPanel) $customPanel.style.display = 'none';
                 if ($urlPanel) $urlPanel.style.display = 'none';
                 // Обновляем статус в основном списке
-                updateTrackStatus(trackId, 'done', 100, '', msg.filename, false);
+                updateTrackStatus(
+                    trackId,
+                    'done',
+                    100,
+                    '',
+                    msg.filename,
+                    false,
+                    msg.candidate,
+                    msg.source
+                );
                 // Убираем из downloadedFiles как парашют
                 if (downloadedFiles[trackId]) {
                     downloadedFiles[trackId].is_parachute = false;
@@ -679,6 +916,11 @@ function parachuteRetry(trackId) {
         action: 'retry',
         track: track,
         services: selectedServices,
+        job_id: currentJobId || '',
+        bitrate: document.getElementById('audio-bitrate')?.value || '192',
+        embed_lyrics: document.getElementById('cb-lyrics')?.checked || false,
+        generate_lrc: document.getElementById('cb-lrc')?.checked || false,
+        output_template: document.getElementById('output-template')?.value.trim() || '{artists} - {title}',
     }));
 }
 
@@ -702,6 +944,11 @@ function parachuteRetryCustom(trackId) {
         services: selectedServices,
         custom_artist: customArtist,
         custom_title: customTitle,
+        job_id: currentJobId || '',
+        bitrate: document.getElementById('audio-bitrate')?.value || '192',
+        embed_lyrics: document.getElementById('cb-lyrics')?.checked || false,
+        generate_lrc: document.getElementById('cb-lrc')?.checked || false,
+        output_template: document.getElementById('output-template')?.value.trim() || '{artists} - {title}',
     }));
 }
 
@@ -719,5 +966,64 @@ function parachuteDownloadUrl(trackId) {
         action: 'download_url',
         track: track,
         url: url,
+        job_id: currentJobId || '',
+        bitrate: document.getElementById('audio-bitrate')?.value || '192',
+        embed_lyrics: document.getElementById('cb-lyrics')?.checked || false,
+        generate_lrc: document.getElementById('cb-lrc')?.checked || false,
+        output_template: document.getElementById('output-template')?.value.trim() || '{artists} - {title}',
     }));
 }
+
+function saveSettings() {
+    const settings = {
+        overwrite: document.getElementById('overwrite-mode')?.value,
+        outputTemplate: document.getElementById('output-template')?.value,
+        minConfidence: document.getElementById('min-confidence')?.value,
+        bitrate: document.getElementById('audio-bitrate')?.value,
+        lyrics: document.getElementById('cb-lyrics')?.checked,
+        lrc: document.getElementById('cb-lrc')?.checked,
+        m3u: document.getElementById('cb-m3u')?.checked,
+        fetchMode: document.getElementById('fetch-mode')?.value,
+        services: Array.from(document.querySelectorAll('.service-cb:checked')).map(cb => cb.value),
+    };
+    localStorage.setItem('smd-settings-v3', JSON.stringify(settings));
+}
+
+function loadSettings() {
+    try {
+        const settings = JSON.parse(localStorage.getItem('smd-settings-v3') || '{}');
+        if (settings.overwrite) document.getElementById('overwrite-mode').value = settings.overwrite;
+        if (settings.outputTemplate) document.getElementById('output-template').value = settings.outputTemplate;
+        if (settings.minConfidence) document.getElementById('min-confidence').value = settings.minConfidence;
+        if (settings.bitrate) document.getElementById('audio-bitrate').value = settings.bitrate;
+        if (typeof settings.lyrics === 'boolean') document.getElementById('cb-lyrics').checked = settings.lyrics;
+        if (typeof settings.lrc === 'boolean') document.getElementById('cb-lrc').checked = settings.lrc;
+        if (typeof settings.m3u === 'boolean') document.getElementById('cb-m3u').checked = settings.m3u;
+        if (settings.fetchMode) document.getElementById('fetch-mode').value = settings.fetchMode;
+        if (Array.isArray(settings.services)) {
+            document.querySelectorAll('.service-cb').forEach(cb => {
+                cb.checked = settings.services.includes(cb.value);
+            });
+        }
+    } catch (_) {
+        localStorage.removeItem('smd-settings-v3');
+    }
+}
+
+async function loadSystemStatus() {
+    const element = document.getElementById('system-status');
+    if (!element) return;
+    try {
+        const response = await fetch('/api/system');
+        const data = await response.json();
+        const ffmpeg = data.ffmpeg ? 'FFmpeg ✓' : 'FFmpeg ✗';
+        const deno = data.deno ? 'Deno ✓' : 'Deno —';
+        element.textContent = `${ffmpeg} · ${deno} · Python ${data.python}`;
+        element.className = `text-[10px] px-1.5 leading-relaxed ${data.ffmpeg ? 'text-emerald-400/70' : 'text-red-300/80'}`;
+    } catch (_) {
+        element.textContent = 'Диагностика недоступна';
+    }
+}
+
+loadSettings();
+loadSystemStatus();

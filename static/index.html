@@ -507,7 +507,7 @@
                             ⚙️ Настройки
                         </button>
                         <div id="services-menu"
-                            class="hidden absolute right-0 mt-3 w-64 bg-spotify-dark/95 border border-white/10 rounded-xl p-3 shadow-[0_0_30px_rgba(0,0,0,0.8)] z-[100] animate-fade-in flex flex-col gap-2">
+                            class="hidden absolute right-0 mt-3 w-80 max-h-[80vh] overflow-y-auto bg-spotify-dark/95 border border-white/10 rounded-xl p-3 shadow-[0_0_30px_rgba(0,0,0,0.8)] z-[100] animate-fade-in flex flex-col gap-2">
 
                             <div class="text-[10px] text-white/50 uppercase tracking-wider px-1.5 mt-1 font-semibold">
                                 Источники скачивания</div>
@@ -535,12 +535,52 @@
                                 парсинга</div>
                             <select id="fetch-mode"
                                 class="w-full h-12 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50 transition-all appearance-none cursor-pointer pr-8 bg-no-repeat bg-[url('data:image/svg+xml;utf8,<svg xmlns=\'http://www.w3.org/2000/svg\' width=\'16\' height=\'16\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'white\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'><polyline points=\'6 9 12 15 18 9\'></polyline></svg>')] bg-[length:12px] bg-[position:calc(100%-8px)_center]">
-                                <option value="combo" class="bg-spotify-dark text-white">🔥 Комбо (Chosic+Spotify)
+                                <option value="combo" class="bg-spotify-dark text-white">🔥 Spotify + резерв Chosic
                                 </option>
                                 <option value="chosic" class="bg-spotify-dark text-white">🌐 Только Chosic</option>
                                 <option value="spotifyscraper" class="bg-spotify-dark text-white">⚡ SpotifyClient
                                 </option>
                             </select>
+
+                            <div class="h-px bg-white/10 my-1"></div>
+                            <div class="text-[10px] text-white/50 uppercase tracking-wider px-1.5 font-semibold">
+                                Файлы и совпадения</div>
+                            <label class="text-xs text-white/60 px-1.5">Если файл уже существует</label>
+                            <select id="overwrite-mode"
+                                class="w-full h-10 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50">
+                                <option value="skip" class="bg-spotify-dark">Пропустить</option>
+                                <option value="metadata" class="bg-spotify-dark">Обновить теги</option>
+                                <option value="force" class="bg-spotify-dark">Перезаписать</option>
+                                <option value="copy" class="bg-spotify-dark">Создать копию</option>
+                            </select>
+                            <label class="text-xs text-white/60 px-1.5">Шаблон имени файла</label>
+                            <input id="output-template" value="{artists} - {title}" maxlength="300"
+                                class="w-full h-10 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50">
+                            <label class="text-xs text-white/60 px-1.5">Минимальная уверенность, %</label>
+                            <input id="min-confidence" type="number" value="62" min="0" max="100"
+                                class="w-full h-10 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50">
+                            <label class="text-xs text-white/60 px-1.5">Битрейт MP3</label>
+                            <select id="audio-bitrate"
+                                class="w-full h-10 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50">
+                                <option value="128" class="bg-spotify-dark">128 kbps — размер меньше</option>
+                                <option value="192" class="bg-spotify-dark" selected>192 kbps — рекомендуется</option>
+                                <option value="320" class="bg-spotify-dark">320 kbps — без улучшения слабого исходника</option>
+                            </select>
+                            <label class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" id="cb-lyrics" class="custom-checkbox">
+                                <span class="text-sm">Искать и вшивать текст</span>
+                            </label>
+                            <label class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" id="cb-lrc" class="custom-checkbox">
+                                <span class="text-sm">Создавать синхронный .lrc</span>
+                            </label>
+                            <label class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" id="cb-m3u" class="custom-checkbox">
+                                <span class="text-sm">Создать плейлист .m3u8</span>
+                            </label>
+                            <div id="system-status" class="text-[10px] text-white/40 px-1.5 leading-relaxed">
+                                Проверка FFmpeg и Deno…
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -584,6 +624,10 @@
                     <p id="playlist-count" class="text-spotify-light/60 text-xs mt-1"></p>
                 </div>
                 <div class="flex items-center gap-3 flex-shrink-0">
+                    <button id="btn-preview" onclick="previewMatches()"
+                        class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
+                        Проверить совпадения
+                    </button>
                     <button onclick="toggleAll(true)"
                         class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
                         Выбрать все
@@ -654,12 +698,19 @@
                         </svg>
                         <span id="btn-download-text">Скачать выбранные</span>
                     </button>
+                    <button id="btn-cancel" onclick="cancelDownload()"
+                        class="hidden h-12 px-4 rounded-xl text-sm font-semibold text-red-300 bg-red-500/10 hover:bg-red-500/20 border border-red-500/20 transition">
+                        Отменить
+                    </button>
 
                     <span id="progress-text" class="text-spotify-light text-sm"></span>
                     <span id="timer-text" class="text-white text-sm font-mono ml-2 hidden bg-white/10 px-2 py-1 rounded-md">00:00</span>
                 </div>
 
                 <div class="flex items-center gap-3">
+                    <a id="download-report" href="#" class="hidden text-xs text-spotify-green hover:text-white transition">
+                        Скачать отчёт
+                    </a>
                     <span id="selected-count" class="text-spotify-light/60 text-xs"></span>
                 </div>
             </div>
@@ -696,7 +747,7 @@
     <!-- ═══════════════ ТОСТ-УВЕДОМЛЕНИЯ ═══════════════ -->
     <div id="toast-container" class="fixed top-20 right-4 z-[100] flex flex-col gap-2"></div>
 
-    <script src="/app.js?v=1.2"></script>
+    <script src="/app.js?v=3.0.0-beta.1"></script>
 </body>
 
 </html>
