@@ -95,7 +95,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Spotify Music Downloader",
-    version="3.0.0-beta.1",
+    version="3.0.0-beta.2",
     description="Local Spotify metadata and audio matching application.",
     lifespan=lifespan,
 )

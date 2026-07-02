@@ -1,9 +1,11 @@
 [project]
 name = "spotify-music-downloader"
-version = "3.0.0b1"
+version = "3.0.0b2"
 description = "Local Spotify metadata matcher and audio downloader with a web UI"
 readme = "README.md"
 requires-python = ">=3.11,<3.15"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
 dependencies = [
     "fastapi>=0.103,<1",
     "pydantic>=2.9,<3",
