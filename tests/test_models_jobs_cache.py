@@ -52,6 +52,50 @@ def test_job_summary_distinguishes_success_and_failure(tmp_path: Path):
     assert summary["skipped"] == 1
 
 
+def test_shareable_job_report_is_ordered_and_redacts_local_paths(tmp_path: Path):
+    output_dir = tmp_path / "private-user" / "downloads"
+    output_dir.mkdir(parents=True)
+    manager = JobManager()
+    job = manager.create(
+        output_dir,
+        2,
+        settings={"services": ["yt"], "min_confidence": 68},
+        metadata={"application_version": "test"},
+    )
+    job.start()
+    second = TrackInfo(id="second", title="Second", artist="Artist")
+    first = TrackInfo(id="first", title="First", artist="Artist")
+    job.record(
+        DownloadOutcome(
+            track_id=second.id,
+            status="error",
+            index=1,
+            error=f"failed in {output_dir / 'temp.mp3'}",
+            target=second,
+        )
+    )
+    job.record(
+        DownloadOutcome(
+            track_id=first.id,
+            status="done",
+            index=0,
+            filename="First.mp3",
+            target=first,
+            selection_reason="selected",
+        )
+    )
+    job.finish()
+
+    report = job.report()
+    serialized = json.dumps(report, ensure_ascii=False)
+    assert report["schema_version"] == 2
+    assert report["settings"]["min_confidence"] == 68
+    assert [item["track_id"] for item in report["tracks"]] == ["first", "second"]
+    assert "output_dir" not in report
+    assert str(output_dir) not in serialized
+    assert "<downloads>" in serialized or "<local-path>" in serialized
+
+
 def test_job_manager_cancels_all_active_jobs(tmp_path: Path):
     manager = JobManager()
     active = manager.create(tmp_path, 1)
@@ -83,3 +127,31 @@ def test_archive_rejects_paths_outside_output(tmp_path: Path):
         encoding="utf-8",
     )
     assert archive.find(_track()) is None
+
+
+@pytest.mark.parametrize(
+    "bad_cache", [b"\xff", b"[]", b'{"a":42}', b'{"a":{"stored_at":"bad","value":2}}']
+)
+def test_bad_cache_does_not_prevent_later_writes(bad_cache, tmp_path):
+    path = tmp_path / "cache.json"
+    path.write_bytes(bad_cache)
+    cache = PersistentTTLCache(path, 60, max_items=1)
+    assert cache.get("a") is None
+    cache.set("b", 1)
+    cache.set("c", 2)
+    assert cache.recent_values() == [2]
+    assert PersistentTTLCache(path, 60).get("c") == 2
+
+
+def test_invalid_archive_entries_are_ignored(tmp_path):
+    archive = DownloadArchive(tmp_path)
+    for value in (
+        None,
+        42,
+        "not a record",
+        {"path": None},
+        {"path": "bad\x00bad.mp3"},
+        {"path": str(archive.path)},
+    ):
+        archive.path.write_text(json.dumps({"id": value}), encoding="utf-8")
+        assert archive.find(_track()) is None

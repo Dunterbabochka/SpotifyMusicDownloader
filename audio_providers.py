@@ -47,6 +47,7 @@ class DownloadCancelled(RuntimeError):
 
 def find_executable(name: str) -> str | None:
     candidates = [
+        config.APPLICATION_DIR / f"{name}.exe",
         config.BASE_DIR / f"{name}.exe",
         config.APP_DATA_DIR / f"{name}.exe",
         Path.home() / ".spotdl" / f"{name}.exe",
@@ -92,6 +93,7 @@ class YtDlpAudioProvider(AudioProvider):
         self.service = service
         self.name = "YouTube" if service == AudioService.YOUTUBE else "SoundCloud"
         self.bitrate = bitrate if bitrate in {"128", "192", "320"} else "192"
+        self.search_diagnostics: dict[str, Any] = {}
 
     def _search_queries(self, track: TrackInfo) -> list[str]:
         artist = sanitize_search_query(track.artist)
@@ -167,6 +169,7 @@ class YtDlpAudioProvider(AudioProvider):
             return list(collected.values())
         except Exception as exc:
             logger.info("YouTube Music API search failed: %s", exc)
+            self.search_diagnostics.setdefault("errors", []).append(f"YouTube Music API: {exc}")
             return []
 
     def _common_options(self) -> dict[str, Any]:
@@ -174,6 +177,7 @@ class YtDlpAudioProvider(AudioProvider):
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
+            "socket_timeout": 15,
             "retries": 4,
             "fragment_retries": 4,
         }
@@ -185,23 +189,41 @@ class YtDlpAudioProvider(AudioProvider):
         return options
 
     def _search_sync(self, track: TrackInfo) -> list[CandidateInfo]:
+        self.search_diagnostics = {
+            "cache_hit": False,
+            "queries": [],
+            "errors": [],
+            "ytmusic_candidates": 0,
+        }
         options = {
             **self._common_options(),
             "skip_download": True,
             "extract_flat": "in_playlist",
         }
+        ytmusic_candidates = self._ytmusic_candidates(track)
+        self.search_diagnostics["ytmusic_candidates"] = len(ytmusic_candidates)
         collected: dict[str, CandidateInfo] = {
-            _candidate_key(candidate.url): candidate
-            for candidate in self._ytmusic_candidates(track)
+            _candidate_key(candidate.url): candidate for candidate in ytmusic_candidates
         }
         with yt_dlp.YoutubeDL(options) as ydl:
             for query in self._search_queries(track):
+                query_diagnostic: dict[str, Any] = {
+                    "query": query,
+                    "status": "requested",
+                    "results": 0,
+                }
+                self.search_diagnostics["queries"].append(query_diagnostic)
                 try:
                     info = ydl.extract_info(query, download=False)
                 except Exception as exc:
                     logger.info("%s search failed for %s: %s", self.name, query, exc)
+                    query_diagnostic["status"] = "error"
+                    query_diagnostic["error"] = str(exc)
+                    self.search_diagnostics["errors"].append(str(exc))
                     continue
                 entries = info.get("entries") if isinstance(info, dict) else None
+                query_diagnostic["status"] = "results"
+                query_diagnostic["results"] = len(entries or [])
                 for item in entries or []:
                     if not isinstance(item, dict):
                         continue
@@ -251,28 +273,40 @@ class YtDlpAudioProvider(AudioProvider):
 
     async def candidates(self, track: TrackInfo) -> list[CandidateInfo]:
         cache_payload = {
-            "version": 4,
+            "version": 5,
             "service": self.service.value,
             "id": track.id,
             "title": track.title,
             "artist": track.artist,
             "duration_ms": track.duration_ms,
             "isrc": track.isrc,
+            "album": track.album,
+            "explicit": track.explicit,
+            "artists": track.artists,
         }
         cache_key = hashlib.sha256(
             json.dumps(cache_payload, sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()
-        cached = SEARCH_CACHE.get(cache_key)
-        if isinstance(cached, list):
+        cached = await asyncio.to_thread(SEARCH_CACHE.get, cache_key)
+        if isinstance(cached, list) and cached:
             try:
-                return [CandidateInfo.model_validate(item) for item in cached]
+                candidates = [CandidateInfo.model_validate(item) for item in cached]
+                self.search_diagnostics = {
+                    "cache_hit": True,
+                    "queries": [],
+                    "errors": [],
+                    "cached_candidates": len(candidates),
+                }
+                return candidates
             except (TypeError, ValueError):
                 pass
-        candidates = await asyncio.to_thread(self._search_sync, track)
-        SEARCH_CACHE.set(
-            cache_key,
-            [candidate.model_dump(mode="json") for candidate in candidates],
-        )
+        candidates = await asyncio.wait_for(asyncio.to_thread(self._search_sync, track), timeout=45)
+        if candidates:
+            await asyncio.to_thread(
+                SEARCH_CACHE.set,
+                cache_key,
+                [candidate.model_dump(mode="json") for candidate in candidates],
+            )
         return candidates
 
     def _download_sync(

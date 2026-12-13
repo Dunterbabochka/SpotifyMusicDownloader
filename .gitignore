@@ -21,6 +21,8 @@ ffmpeg.exe
 ffprobe.exe
 .pytest_cache/
 .ruff_cache/
+.tmp/
+.playwright-mcp/
 *.log
 *.egg-info/
 build/

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -12,6 +13,33 @@ from pathlib import Path
 from typing import Any
 
 from models import DownloadOutcome
+
+
+def _sanitize_report_value(value: Any, private_roots: tuple[Path, ...]) -> Any:
+    """Remove local absolute paths while preserving useful diagnostic text."""
+    if isinstance(value, dict):
+        return {
+            str(key): _sanitize_report_value(item, private_roots) for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_report_value(item, private_roots) for item in value]
+    if isinstance(value, str):
+        sanitized = value
+        replacements = (
+            (str(private_roots[0]), "<downloads>"),
+            (str(private_roots[1]), "<home>"),
+        )
+        for private_path, marker in replacements:
+            if private_path:
+                sanitized = sanitized.replace(private_path, marker)
+                sanitized = sanitized.replace(private_path.replace(chr(92), "/"), marker)
+        sanitized = re.sub(
+            r"(?i)\b[A-Z]:[\\/][^\s\"']+",
+            "<local-path>",
+            sanitized,
+        )
+        return sanitized
+    return value
 
 
 class JobStatus(StrEnum):
@@ -31,8 +59,11 @@ class DownloadJob:
     finished_at: datetime | None = None
     outcomes: list[DownloadOutcome] = field(default_factory=list)
     events: list[dict[str, Any]] = field(default_factory=list)
+    settings: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
     cancel_event: threading.Event = field(default_factory=threading.Event)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    _report_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def start(self) -> None:
         with self._lock:
@@ -48,12 +79,16 @@ class DownloadJob:
             self.events = self.events[-2000:]
 
     def cancel(self) -> None:
-        self.cancel_event.set()
         with self._lock:
+            if self.finished_at is not None:
+                return
+            self.cancel_event.set()
             self.status = JobStatus.CANCELLED
 
     def finish(self) -> None:
         with self._lock:
+            if self.finished_at is not None:
+                return
             self.finished_at = datetime.now(UTC)
             self.status = JobStatus.CANCELLED if self.cancel_event.is_set() else JobStatus.COMPLETED
 
@@ -76,22 +111,45 @@ class DownloadJob:
             }
 
     def report(self) -> dict[str, Any]:
-        return {
-            **self.summary(),
-            "tracks": [outcome.model_dump(mode="json") for outcome in self.outcomes],
-            "events": list(self.events),
-        }
+        with self._lock:
+            summary = self.summary()
+            summary.pop("output_dir", None)
+            outcomes = sorted(
+                self.outcomes,
+                key=lambda outcome: (
+                    outcome.index is None,
+                    outcome.index if outcome.index is not None else 0,
+                ),
+            )
+            report = {
+                "schema_version": 2,
+                "report_type": "spotify_music_downloader_diagnostics",
+                "privacy": (
+                    "Локальные каталоги, cookies и токены в этот отчёт не включаются. "
+                    "Перед публикацией всё равно просмотрите файл."
+                ),
+                **summary,
+                "environment": dict(self.metadata),
+                "settings": dict(self.settings),
+                "tracks": [outcome.model_dump(mode="json") for outcome in outcomes],
+                "events": list(self.events),
+            }
+        return _sanitize_report_value(
+            report,
+            (self.output_dir.resolve(), Path.home().resolve()),
+        )
 
     def save_report(self, directory: Path) -> Path:
-        directory.mkdir(parents=True, exist_ok=True)
-        destination = directory / f"{self.id}.json"
-        temporary = destination.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(self.report(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        temporary.replace(destination)
-        return destination
+        with self._report_lock:
+            directory.mkdir(parents=True, exist_ok=True)
+            destination = directory / f"{self.id}.json"
+            temporary = destination.with_suffix(".json.tmp")
+            temporary.write_text(
+                json.dumps(self.report(), ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            temporary.replace(destination)
+            return destination
 
 
 class JobManager:
@@ -99,8 +157,20 @@ class JobManager:
         self._jobs: dict[str, DownloadJob] = {}
         self._lock = threading.RLock()
 
-    def create(self, output_dir: Path, total: int) -> DownloadJob:
-        job = DownloadJob(output_dir=output_dir.resolve(), total=total)
+    def create(
+        self,
+        output_dir: Path,
+        total: int,
+        *,
+        settings: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> DownloadJob:
+        job = DownloadJob(
+            output_dir=output_dir.resolve(),
+            total=total,
+            settings=dict(settings or {}),
+            metadata=dict(metadata or {}),
+        )
         with self._lock:
             self._jobs[job.id] = job
             if len(self._jobs) > 100:

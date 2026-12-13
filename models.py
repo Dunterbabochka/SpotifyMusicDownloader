@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -37,9 +37,10 @@ class AudioBitrate(StrEnum):
 
 
 class PlaylistRequest(BaseModel):
-    url: str
+    url: str = Field(max_length=4096)
     fetch_mode: FetchMode = FetchMode.COMBO
     refresh: bool = False
+    offline: bool = False
 
     @field_validator("url")
     @classmethod
@@ -79,6 +80,36 @@ class TrackInfo(BaseModel):
         if not self.album_artist and self.artists:
             self.album_artist = self.artists[0]
         return self
+
+
+class PlaylistSnapshot(BaseModel):
+    """Portable metadata only. Opening a file does not create a download job."""
+
+    format: Literal["smd-playlist-v1"]
+    url: str = Field(max_length=4096)
+    playlist_name: str = Field(min_length=1, max_length=1000)
+    playlist_owner: str = Field(max_length=1000)
+    fetched_at: int | None = Field(default=None, ge=0, le=253402300799)
+    partial: bool = False
+    expected_tracks: int | None = Field(default=None, ge=0)
+    tracks: list[TrackInfo] = Field(min_length=1, max_length=10000)
+
+    @field_validator("url")
+    @classmethod
+    def validate_url(cls, value: str) -> str:
+        return validate_spotify_url(value)
+
+    @field_validator("tracks")
+    @classmethod
+    def validate_tracks(cls, tracks: list[TrackInfo]) -> list[TrackInfo]:
+        for track in tracks:
+            if track.id.startswith("chosic_") and track.id.replace("_", "").isalnum():
+                track.spotify_url = None
+            else:
+                track.spotify_url = validate_spotify_url(f"spotify:track:{track.id}")
+            # Opening an offline document should never contact hosts supplied by a file.
+            track.cover_url = ""
+        return tracks
 
 
 class DownloadRequest(BaseModel):
@@ -132,6 +163,7 @@ class RetryAction(StrEnum):
 
 class ParachuteRequest(BaseModel):
     action: RetryAction
+    row_index: int | None = Field(default=None, ge=0)
     track: TrackInfo
     services: list[AudioService] = Field(default_factory=lambda: list(AudioService))
     custom_artist: str = Field(default="", max_length=1000)
@@ -163,11 +195,12 @@ class CandidateInfo(BaseModel):
     views: int = 0
     score: float = Field(default=0, ge=0, le=100)
     confidence: str = "low"
-    details: dict[str, float] = Field(default_factory=dict)
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 class PreviewRequest(BaseModel):
     tracks: list[TrackInfo] = Field(min_length=1, max_length=50)
+    min_confidence: float = Field(default=62.0, ge=0, le=100)
     services: list[AudioService] = Field(
         default_factory=lambda: [AudioService.YOUTUBE, AudioService.SOUNDCLOUD]
     )
@@ -176,6 +209,7 @@ class PreviewRequest(BaseModel):
 class DownloadOutcome(BaseModel):
     track_id: str
     status: str
+    index: int | None = Field(default=None, ge=0)
     filename: str = ""
     error: str = ""
     is_parachute: bool = False
@@ -183,3 +217,6 @@ class DownloadOutcome(BaseModel):
     source: str = ""
     candidate: CandidateInfo | None = None
     validation: dict[str, Any] = Field(default_factory=dict)
+    target: TrackInfo | None = None
+    selection_reason: str = ""
+    diagnostics: dict[str, Any] = Field(default_factory=dict)

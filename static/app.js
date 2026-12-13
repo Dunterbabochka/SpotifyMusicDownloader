@@ -6,7 +6,7 @@
 
 // ─── Глобальное состояние ──────────────────────────────────────────────────
 let allTracks = [];          // Все треки из плейлиста
-let downloadedFiles = {};    // { track_id: { filename, is_parachute } }
+let downloadedFiles = {};    // { rowIndex: { filename, is_parachute } }
 let isDownloading = false;   // Флаг процесса скачивания
 let ws = null;               // WebSocket-соединение
 let parachuteWs = null;      // WebSocket для парашют-модалки
@@ -40,83 +40,273 @@ const $downloadReport = document.getElementById('download-report');
 
 // ─── Анализ плейлиста ──────────────────────────────────────────────────────
 
+const $filter = document.getElementById('track-filter');
+const $results = document.getElementById('search-results');
+const $refresh = document.getElementById('btn-refresh');
+let recent = [];
+let activeCollection = null;
+let trackKeywords = [];
+let previewing = null;
+let lookupController = null;
+let maxTracks = 5000;
+
+const normalize = text => String(text ?? '').normalize('NFKC').toLowerCase()
+    .replaceAll('ё', 'е').replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+
+function errorMessage(body, fallback) {
+    const details = body.detail || body.details;
+    if (Array.isArray(details)) {
+        return details.map(item => item.msg?.replace(/^Value error, /, '')).filter(Boolean).join(' ') || fallback;
+    }
+    return typeof details === 'string' ? details : fallback;
+}
+
+async function requestJson(path, options) {
+    const response = await fetch(path, options);
+    const body = await response.json().catch(() => null);
+    if (!response.ok || !body) throw new Error(errorMessage(body || {}, 'Сервер не ответил. Повторите попытку.'));
+    return body;
+}
+
+async function loadRecent(show = false) {
+    try {
+        recent = await requestJson('/api/recent');
+        if (show && !$url.value && !activeCollection && !lookupController) renderResults('');
+    } catch (_) {
+        // Direct URLs still work when the history is unavailable.
+    }
+}
+
+function renderResults(query, online = [], note = '') {
+    const words = normalize(query).split(' ');
+    const local = recent.filter(item => {
+        const name = normalize(item.playlist_name + ' ' + item.playlist_owner);
+        return words.every(word => name.includes(word));
+    });
+    const list = document.getElementById('search-list');
+    list.replaceChildren();
+    const seen = new Set();
+    for (const item of [...local, ...online]) {
+        if (seen.has(item.url)) continue;
+        seen.add(item.url);
+        const offline = Boolean(item.fetch_mode);
+        const button = document.createElement('button');
+        button.className = 'search-hit';
+        const label = offline ? (item.partial ? 'Часть списка' : 'Из кэша') : 'Spotify';
+        const subtitle = [item.playlist_owner, offline ? item.total_tracks + ' тр.' : ''].filter(Boolean).join(' · ');
+        button.innerHTML = `<span class="min-w-0 flex-1">
+            <span class="block text-sm font-semibold truncate">${escapeHtml(item.playlist_name)}</span>
+            <span class="block text-xs text-spotify-light truncate">${escapeHtml(subtitle)}</span>
+            </span><span class="hit-label">${label}</span>`;
+        button.addEventListener('click', () => openCollection(item.url, {offline, mode: item.fetch_mode}));
+        list.appendChild(button);
+    }
+    document.getElementById('search-title').textContent = query ? 'Результаты поиска' : 'Недавние';
+    const link = document.getElementById('open-search');
+    link.classList.toggle('hidden', !query);
+    if (query) link.href = 'https://open.spotify.com/search/' + encodeURIComponent(query) + '/playlists';
+    document.getElementById('close-search').classList.toggle('hidden', !activeCollection && !query);
+    document.getElementById('search-note').textContent = note || (query && !seen.size ? 'Плейлисты не найдены.' : '');
+    $results.classList.toggle('hidden', !query && !seen.size);
+    $welcome.classList.toggle('hidden', Boolean(activeCollection) || Boolean(query));
+}
+
+let catalogRequest = null;
+function closeResults() {
+    catalogRequest?.abort();
+    $results.classList.add('hidden');
+    $welcome.classList.toggle('hidden', Boolean(activeCollection));
+}
+function isLink(text) {
+    return /^(?:[\w+.-]+:\/\/|spotify:|www\.|open\.spotify\.com\/)/i.test(text);
+}
+
 async function analyzePlaylist() {
-    const url = $url.value.trim();
-    if (!url) {
-        showToast('Введите ссылку на плейлист Spotify', 'warning');
+    if (lookupController) return lookupController.abort('cancelled');
+    if (isDownloading || previewing) return;
+    const value = $url.value.trim();
+    if (isLink(value)) return openCollection(value);
+    if (value.length < 2 || value.length > 150) {
+        showToast('Введите от 2 до 150 символов или ссылку Spotify.', 'warning');
         $url.focus();
         return;
     }
-
-    // Сброс UI
     hideError();
-    setLoading(true);
-
-    const fetchMode = document.getElementById('fetch-mode') ? document.getElementById('fetch-mode').value : 'combo';
-
+    catalogRequest?.abort();
+    const request = catalogRequest = new AbortController();
+    renderResults(value, [], 'Идёт поиск в Spotify…');
     try {
-        const response = await fetch('/api/fetch_playlist', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: url, fetch_mode: fetchMode }),
-        });
-
-        if (!response.ok) {
-            const err = await response.json();
-            throw new Error(err.detail || 'Не удалось получить плейлист');
-        }
-
-        const data = await response.json();
-        allTracks = data.tracks;
-        downloadedFiles = {};
-
-        // Отображаем информацию о плейлисте
-        renderPlaylistInfo(data);
-        renderTracks(data.tracks);
-
-        $welcome.classList.add('hidden');
-        $playlistInfo.classList.remove('hidden');
-        $tracksContainer.classList.remove('hidden');
-        $bottomBar.classList.remove('hidden');
-
-        updateSelectedCount();
-        showToast(`Найдено ${data.total_tracks} треков`, 'success');
-
+        const hits = await requestJson('/api/search_playlists?q=' + encodeURIComponent(value), {signal: request.signal});
+        if (!request.signal.aborted) renderResults(value, hits);
     } catch (error) {
-        showError(error.message);
-        showToast('Ошибка при анализе плейлиста', 'error');
+        if (!request.signal.aborted) renderResults(value, [], error.message);
+    }
+}
+
+async function openCollection(url, {offline = false, refresh = false, mode} = {}) {
+    if (isDownloading || previewing || lookupController) return;
+    closeResults();
+    hideError();
+    const request = lookupController = new AbortController();
+    const timer = setTimeout(() => request.abort(), 105000);
+    setLoading(true);
+    try {
+        const data = await requestJson('/api/fetch_playlist', {
+            method: 'POST',
+            signal: request.signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({url, refresh, offline, fetch_mode: mode || document.getElementById('fetch-mode').value || 'combo'}),
+        });
+        if (!data.tracks?.length) throw new Error('В списке нет доступных треков.');
+        if (refresh && data.stale && activeCollection?.url === data.url) {
+            showError('Обновить список не удалось. Текущий выбор сохранён.');
+            return;
+        }
+        displayCollection(data);
+    } catch (error) {
+        if (request.signal.reason !== 'cancelled') {
+            showError(request.signal.aborted ? 'Время ожидания истекло. Попробуйте открыть недавний список.' : error.message);
+        }
+        if (!activeCollection && recent.length) renderResults('');
     } finally {
+        clearTimeout(timer);
+        lookupController = null;
         setLoading(false);
     }
 }
 
-// ─── Рендер информации о плейлисте ─────────────────────────────────────────
+function displayCollection(data) {
+    activeCollection = data;
+    $url.value = data.url;
+    allTracks = data.tracks;
+    downloadedFiles = {};
+    currentJobId = null;
+    $downloadReport.classList.add('hidden');
+    $timerText.classList.add('hidden');
+    $progressText.textContent = '';
+    $globalProgressBar.style.width = '0%';
+    $filter.value = '';
+    trackKeywords = allTracks.map(t => normalize([t.title, t.artist, t.album].join(' ')));
+    renderPlaylistInfo(data);
+    renderTracks(allTracks);
+    $welcome.classList.add('hidden');
+    $playlistInfo.classList.remove('hidden');
+    $tracksContainer.classList.remove('hidden');
+    $bottomBar.classList.remove('hidden');
+    filterTracks();
+    window.scrollTo(0, 0);
+    loadRecent();
+}
+
+const $fileInput = document.getElementById('snapshot-file');
+document.getElementById('open-snapshot').addEventListener('click', () => $fileInput.click());
+$fileInput.addEventListener('change', async () => {
+    const file = $fileInput.files[0];
+    $fileInput.value = '';
+    if (!file || previewing || isDownloading || lookupController) return;
+    if (file.size > 16 * 1024 * 1024) return showError('Размер списка превышает 16 МБ.');
+    hideError();
+    closeResults();
+    lookupController = new AbortController();
+    setLoading(true);
+    try {
+        const data = await requestJson('/api/open_snapshot', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: await file.text(),
+        });
+        displayCollection(data);
+    } catch (_) {
+        showError('Не удалось открыть список. Выберите JSON, созданный кнопкой «Сохранить JSON».');
+    } finally {
+        lookupController = null;
+        setLoading(false);
+    }
+});
+document.getElementById('save-snapshot').addEventListener('click', () => {
+    const {url, playlist_name, playlist_owner, partial, expected_tracks, fetched_at} = activeCollection;
+    const tracks = allTracks.map(({cover_url, ...track}) => track);
+    const snapshot = {format: 'smd-playlist-v1', url, playlist_name, playlist_owner, partial, expected_tracks, fetched_at, tracks};
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(snapshot)], {type: 'application/json'}));
+    link.download = 'playlist-' + url.split('/').pop() + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+});
+
+$url.addEventListener('input', () => {
+    closeResults();
+    hideError();
+    const query = $url.value.trim();
+    if (!query && !activeCollection) renderResults('');
+    if (query && query.length <= 150 && !isLink(query)) {
+        renderResults(query, [], 'Нажмите Enter для поиска в Spotify.');
+    }
+});
+document.getElementById('close-search').addEventListener('click', closeResults);
+document.getElementById('recent-button').addEventListener('click', async () => {
+    closeResults();
+    await loadRecent();
+    if (!recent.length) return showToast('Нет сохранённых списков.');
+    renderResults('');
+    window.scrollTo(0, 0);
+});
+$refresh.addEventListener('click', () => openCollection(activeCollection.url, {refresh: true}));
 
 function renderPlaylistInfo(data) {
     document.getElementById('playlist-name').textContent = data.playlist_name;
     document.getElementById('playlist-owner').textContent = data.playlist_owner;
-    document.getElementById('playlist-count').textContent = `${data.total_tracks} треков`;
-
+    const minutes = Math.round(allTracks.reduce((sum, t) => sum + t.duration_ms, 0) / 60000);
+    const details = [data.total_tracks + ' тр.', minutes ? minutes + ' мин' : '',
+        data.source === 'file' ? 'Из файла' : data.source === 'chosic' ? 'Chosic' : 'Spotify'];
+    if (data.cached) details.push('Из кэша');
+    if (data.fetched_at) details.push(new Date(data.fetched_at * 1000).toLocaleString('ru-RU', {dateStyle:'short', timeStyle:'short'}));
+    document.getElementById('playlist-count').textContent = details.filter(Boolean).join(' · ');
+    const notes = [];
+    if (data.source === 'file') notes.push('Список открыт без обложек. Нажмите «Обновить», чтобы загрузить актуальные данные Spotify.');
+    if (data.stale) notes.push('Обновление не удалось. Открыта сохранённая копия.');
+    if (data.partial) notes.push(`Получена только часть списка${data.expected_tracks ? ' (' + data.total_tracks + ' из ' + data.expected_tracks + ')' : ''}. Попробуйте обновить позже.`);
+    else if (data.expected_tracks > data.total_tracks) notes.push('Пропущено недоступных записей: ' + (data.expected_tracks - data.total_tracks));
+    if (data.total_tracks > maxTracks) notes.push('Выберите до ' + maxTracks + ' треков для одного задания.');
+    const notice = document.getElementById('playlist-notice');
+    notice.classList.toggle('hidden', !notes.length);
+    notice.textContent = notes.join(' ');
     const cover = document.getElementById('playlist-cover');
-    if (data.playlist_image) {
-        cover.src = data.playlist_image;
-        cover.classList.remove('hidden');
-    } else {
-        cover.classList.add('hidden');
-    }
+    const src = safeImageUrl(data.playlist_image);
+    cover.classList.toggle('hidden', !src);
+    cover.onerror = () => cover.classList.add('hidden');
+    if (src) cover.src = src;
+    else cover.removeAttribute('src');
 }
+
+function filterTracks() {
+    const terms = normalize($filter.value).split(' ').filter(Boolean);
+    let count = 0;
+    const rows = $tracksList.children;
+    for (let i = 0; i < rows.length; i++) {
+        const match = terms.every(term => trackKeywords[i].includes(term));
+        rows[i].hidden = !match;
+        if (match) count++;
+    }
+    document.getElementById('filter-info').textContent = terms.length ? `Найдено: ${count} из ${rows.length}` : '';
+    document.getElementById('select-all').textContent = terms.length ? 'Выбрать найденные' : 'Выбрать все';
+    document.getElementById('select-none').textContent = terms.length ? 'Снять с найденных' : 'Снять все';
+    updateSelectedCount();
+}
+
+$filter.addEventListener('input', filterTracks);
+loadRecent(true);
 
 // ─── Рендер списка треков ──────────────────────────────────────────────────
 
 function renderTracks(tracks) {
-    $tracksList.innerHTML = '';
+    const fragment = document.createDocumentFragment();
 
     tracks.forEach((track, index) => {
         const row = document.createElement('div');
-        row.id = `track-${track.id}`;
+        row.id = `track-${index}`;
         row.className = 'track-row flex items-center gap-4 px-5 py-3';
-        row.style.animationDelay = `${index * 30}ms`;
-        row.classList.add('animate-fade-in');
+        if (index < 10) row.classList.add('animate-fade-in');
 
         // Форматирование длительности
         const mins = Math.floor(track.duration_ms / 60000);
@@ -125,13 +315,13 @@ function renderTracks(tracks) {
 
         row.innerHTML = `
             <!-- Чекбокс -->
-            <input type="checkbox" class="custom-checkbox track-checkbox" data-track-id="${track.id}" checked onchange="updateSelectedCount()">
+            <input type="checkbox" class="custom-checkbox track-checkbox" data-row="${index}" aria-label="Выбрать трек ${index + 1}" checked onchange="updateSelectedCount()">
 
             <!-- Номер -->
             <span class="text-xs text-white/30 w-6 text-right flex-shrink-0">${index + 1}</span>
 
             <!-- Обложка -->
-            <img src="${escapeAttribute(safeImageUrl(track.cover_url))}" alt=""
+            <img loading="lazy" decoding="async" ${safeImageUrl(track.cover_url) ? 'src="' + escapeAttribute(safeImageUrl(track.cover_url)) + '"' : ''} alt=""
                  class="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-white/5"
                  onerror="this.style.display='none'">
 
@@ -142,9 +332,9 @@ function renderTracks(tracks) {
             </div>
 
             <!-- Новый тонкий прогресс-бар по центру -->
-            <div class="progress-bar-container hidden" id="progress-container-${track.id}" style="flex: 1; margin: 0 20px;">
+            <div class="progress-bar-container hidden" id="progress-container-${index}" style="flex: 1; margin: 0 20px;">
                 <div class="progress-bar-bg" style="height: 6px;">
-                    <div id="progress-bar-${track.id}" class="progress-bar-fill" style="width: 0%"></div>
+                    <div id="progress-bar-${index}" class="progress-bar-fill" style="width: 0%"></div>
                 </div>
             </div>
 
@@ -152,30 +342,37 @@ function renderTracks(tracks) {
             <span class="text-xs text-white/30 flex-shrink-0 w-10 text-right">${duration}</span>
 
             <!-- Статус -->
-            <div id="status-${track.id}" class="flex-shrink-0 w-36 flex items-center justify-end">
+            <div id="status-${index}" class="flex-shrink-0 w-36 flex items-center justify-end">
                 <!-- Здесь будет статус скачивания -->
             </div>
 
             <!-- Кнопка скачивания (после завершения) -->
-            <div id="download-btn-${track.id}" class="flex-shrink-0 w-8"></div>
+            <div id="download-btn-${index}" class="flex-shrink-0 w-8"></div>
         `;
 
-        $tracksList.appendChild(row);
+        fragment.appendChild(row);
     });
+    $tracksList.replaceChildren(fragment);
 }
 
 // ─── Скачивание выбранных треков ───────────────────────────────────────────
 
 function startDownload() {
-    if (isDownloading) return;
-
-    const selectedTracks = getSelectedTracks();
+    if (isDownloading || previewing || lookupController) return;
+    if (!document.querySelector('.service-cb:checked')) return showToast('Выберите источник аудио в настройках.', 'warning');
+    if (!document.getElementById('min-confidence').reportValidity()) return;
+    const selectedRows = getSelectedRows();
+    if (selectedRows.length > maxTracks) return showToast('За один раз можно выбрать до ' + maxTracks + ' треков.', 'warning');
+    const selectedTracks = selectedRows.map(index => allTracks[index]);
     if (selectedTracks.length === 0) {
         showToast('Выберите хотя бы один трек', 'warning');
         return;
     }
 
+    closeResults();
     isDownloading = true;
+    syncControls();
+    downloadedFiles = {};
     currentJobId = null;
     $btnDownload.disabled = true;
     $btnDownloadText.textContent = 'Скачивание...';
@@ -218,9 +415,11 @@ function startDownload() {
 
     // WebSocket подключение
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    ws = new WebSocket(`${protocol}//${window.location.host}/ws/download`);
+    const connection = ws = new WebSocket(`${protocol}//${window.location.host}/ws/download`);
+    const finished = new Set();
 
     ws.onopen = () => {
+        if (connection !== ws || !isDownloading) return;
         // Отправляем список треков
         ws.send(JSON.stringify({
             tracks: selectedTracks,
@@ -237,29 +436,45 @@ function startDownload() {
     };
 
     ws.onmessage = (event) => {
+        if (connection !== ws || !isDownloading) return;
         const msg = JSON.parse(event.data);
 
         if (msg.status === 'job_started') {
             currentJobId = msg.job_id;
+            if ($downloadReport) {
+                $downloadReport.href = '/api/jobs/' + encodeURIComponent(currentJobId) + '/report';
+                $downloadReport.title = 'Отчёт с кандидатами, оценками и причинами выбора';
+                $downloadReport.classList.remove('hidden');
+            }
+            return;
+        }
+
+        if (msg.status === 'finalizing') {
+            $btnDownloadText.textContent = 'Завершаем...';
+            $progressText.textContent = `Завершаем (${msg.processed || totalTracks} / ${msg.total || totalTracks})`;
+            $globalProgressBar.style.width = '100%';
             return;
         }
 
         // Финальное сообщение — все скачано
         if (msg.status === 'all_done') {
+            if (msg.job_status === 'cancelled') {
+                selectedRows.filter(row => !finished.has(row)).forEach(row => updateTrackStatus(row, 'cancelled', 0));
+            }
             onAllDone(msg);
             return;
         }
 
         // Глобальная ошибка
         if (msg.error && !msg.track_id) {
-            showToast(`Ошибка: ${msg.error}`, 'error');
+            showError(errorMessage(msg, msg.error));
             onAllDone({ total: totalTracks, failed: totalTracks, success: 0 });
             return;
         }
 
         // Обновление статуса конкретного трека
-        const trackId = msg.track_id;
-        if (!trackId) return;
+        const trackId = selectedRows[msg.index];
+        if (trackId === undefined || finished.has(trackId)) return;
 
         updateTrackStatus(
             trackId,
@@ -269,11 +484,13 @@ function startDownload() {
             msg.filename,
             msg.is_parachute,
             msg.candidate,
-            msg.source
+            msg.source,
+            msg.skipped
         );
 
         // Обновляем глобальный прогресс
         if (msg.status === 'done' || msg.status === 'error' || msg.status === 'cancelled') {
+            finished.add(trackId);
             completed++;
             const pct = Math.round((completed / totalTracks) * 100);
             $globalProgressBar.style.width = `${pct}%`;
@@ -289,20 +506,19 @@ function startDownload() {
         }
     };
 
-    ws.onerror = () => {
-        showToast('Ошибка WebSocket-соединения', 'error');
-        onAllDone({ total: totalTracks, failed: totalTracks, success: 0 });
-    };
-
     ws.onclose = () => {
-        if (isDownloading) {
-            onAllDone({ total: totalTracks, failed: totalTracks, success: 0 });
+        if (ws === connection && isDownloading) {
+            showError('Соединение прервано. Проверьте уже сохранённые треки и повторите задание.');
+            onAllDone({ interrupted: true });
         }
     };
 }
 
 function onAllDone(summary = {}) {
     isDownloading = false;
+    ws?.close();
+    ws = null;
+    syncControls();
     $btnDownload.disabled = false;
     $btnDownloadText.textContent = 'Скачать выбранные';
     if ($btnCancel) $btnCancel.classList.add('hidden');
@@ -315,40 +531,52 @@ function onAllDone(summary = {}) {
         $downloadReport.classList.remove('hidden');
     }
 
+    const cancelled = summary.job_status === 'cancelled';
+    const progress = cancelled ? 'Отменено' : summary.failed ? `Ошибок: ${summary.failed}` : 'Готово';
+    $progressText.textContent = summary.interrupted ? 'Прервано' : progress;
+    if (summary.interrupted) return;
+
     // Собираем парашют-треки
     const parachuteTracks = [];
     for (const [trackId, info] of Object.entries(downloadedFiles)) {
         if (info.is_parachute) {
-            const track = allTracks.find(t => t.id === trackId);
+            const track = allTracks[trackId];
             if (track) parachuteTracks.push(track);
         }
     }
 
     if (parachuteTracks.length > 0) {
         showToast(`Скачивание завершено. ${parachuteTracks.length} трек(ов) попали в «парашют» 🪂`, 'warning');
-        setTimeout(() => openParachuteModal(parachuteTracks), 600);
+        openParachuteModal(parachuteTracks);
     }
     if ((summary.failed || 0) > 0) {
         showToast(
             `Завершено: успешно ${summary.success || 0}, ошибок ${summary.failed || 0}.`,
             'error'
         );
-    } else if ((summary.cancelled || 0) > 0 || summary.status === 'cancelled') {
+    } else if ((summary.cancelled || 0) > 0 || summary.job_status === 'cancelled') {
         showToast('Задание отменено.', 'warning');
     } else if (parachuteTracks.length === 0) {
-        const skipped = summary.skipped ? `, пропущено ${summary.skipped}` : '';
-        showToast(`✅ Успешно сохранено ${summary.success ?? summary.total ?? 0}${skipped}`, 'success');
+        const skipped = summary.skipped || 0;
+        const saved = Math.max(0, summary.success - skipped);
+        showToast(`Сохранено новых файлов: ${saved}` + (skipped ? `. Уже на диске: ${skipped}` : ''), 'success');
     }
     if (summary.m3u_filename) {
         showToast(`Плейлист создан: ${summary.m3u_filename}`, 'info');
     }
+    for (const warning of summary.warnings || []) showToast(warning, 'warning');
 }
 
 async function cancelDownload() {
     if (!isDownloading) return;
+    if (ws?.readyState === WebSocket.CONNECTING) {
+        onAllDone({job_status: 'cancelled'});
+        return;
+    }
     if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ action: 'cancel' }));
     }
+    if ($btnCancel) $btnCancel.disabled = true;
     if (currentJobId) {
         try {
             await fetch(`/api/jobs/${encodeURIComponent(currentJobId)}/cancel`, { method: 'POST' });
@@ -356,7 +584,6 @@ async function cancelDownload() {
             // WebSocket cancellation above is the primary path.
         }
     }
-    if ($btnCancel) $btnCancel.disabled = true;
     showToast('Отмена запрошена — текущий сетевой фрагмент может завершиться.', 'warning');
 }
 
@@ -377,7 +604,8 @@ function updateTrackStatus(
     filename,
     is_parachute,
     candidate = null,
-    source = ''
+    source = '',
+    skipped = false
 ) {
     const $status = document.getElementById(`status-${trackId}`);
     const $progressContainer = document.getElementById(`progress-container-${trackId}`);
@@ -388,6 +616,7 @@ function updateTrackStatus(
 
     switch (status) {
         case 'searching':
+            $downloadBtn.replaceChildren();
             $status.innerHTML = `<span class="status-badge bg-blue-500/20 text-blue-300">🔍 Поиск...</span>`;
             if ($progressContainer) $progressContainer.classList.remove('hidden');
             if ($progressBar) {
@@ -403,9 +632,13 @@ function updateTrackStatus(
             break;
 
         case 'matched':
+            $progressContainer?.classList.add('hidden');
             const score = candidate?.score != null ? ` ${Math.round(candidate.score)}%` : '';
             const matchedSource = candidate?.source ? candidate.source.toUpperCase() : 'источник';
             $status.innerHTML = `<span class="status-badge bg-cyan-500/15 text-cyan-300" title="${escapeAttribute(candidate?.title || '')}">🎯 ${escapeHtml(matchedSource)}${score}</span>`;
+            if (candidate?.eligible === false) {
+                $status.innerHTML = `<span class="status-badge bg-yellow-500/15 text-yellow-300" title="${escapeAttribute(candidate.title)}">Сомнительно${score}</span>`;
+            }
             break;
 
         case 'cancelling':
@@ -446,7 +679,7 @@ function updateTrackStatus(
             const sourceBadge = finalSource
                 ? `<span class="text-[10px] text-white/40 ml-1" title="${escapeAttribute(candidate?.title || '')}">${escapeHtml(finalSource)}</span>`
                 : '';
-            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ Готово${parachuteIcon}</span>${sourceBadge}`;
+            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ ${skipped ? 'На диске' : 'Готово'}${parachuteIcon}</span>${sourceBadge}`;
             if ($progressBar) $progressBar.style.width = '100%';
             if (filename) {
                 const encodedFilename = filename.split('/').map(encodeURIComponent).join('/');
@@ -476,29 +709,27 @@ function updateTrackStatus(
 // ─── Управление чекбоксами ─────────────────────────────────────────────────
 
 function toggleAll(checked) {
-    document.querySelectorAll('.track-checkbox').forEach(cb => {
-        cb.checked = checked;
-    });
+    if (isDownloading) return;
+    $tracksList.querySelectorAll('.track-row:not([hidden]) .track-checkbox').forEach(cb => { cb.checked = checked; });
     updateSelectedCount();
 }
 
 function updateSelectedCount() {
-    const total = document.querySelectorAll('.track-checkbox').length;
-    const selected = document.querySelectorAll('.track-checkbox:checked').length;
-    $selectedCount.textContent = `${selected} из ${total} выбрано`;
+    const selected = $tracksList.querySelectorAll('.track-checkbox:checked').length;
+    const hidden = $tracksList.querySelectorAll('[hidden] .track-checkbox:checked').length;
+    $selectedCount.textContent = `${selected} из ${allTracks.length} выбрано` + (hidden ? ` · скрыто ${hidden}` : '');
 }
 
-function getSelectedTracks() {
-    const selectedIds = new Set();
-    document.querySelectorAll('.track-checkbox:checked').forEach(cb => {
-        selectedIds.add(cb.dataset.trackId);
-    });
-    return allTracks.filter(t => selectedIds.has(t.id));
+function getSelectedRows() {
+    return Array.from($tracksList.querySelectorAll('.track-checkbox:checked'), cb => Number(cb.dataset.row));
 }
 
 async function previewMatches() {
-    if (isDownloading) return;
-    const tracks = getSelectedTracks();
+    if (previewing) return previewing.abort();
+    if (isDownloading || lookupController) return;
+    if (!document.getElementById('min-confidence').reportValidity()) return;
+    const rows = getSelectedRows();
+    const tracks = rows.map(index => allTracks[index]);
     if (!tracks.length) {
         showToast('Выберите хотя бы один трек', 'warning');
         return;
@@ -515,40 +746,53 @@ async function previewMatches() {
         return;
     }
 
-    $btnPreview.disabled = true;
-    tracks.forEach(track => updateTrackStatus(track.id, 'searching', 0));
+    const minConfidence = Number(document.getElementById('min-confidence').value || 62);
+    previewing = new AbortController();
+    closeResults();
+    syncControls();
+    $btnPreview.disabled = false;
+    $btnPreview.textContent = 'Остановить проверку';
+    let processed = 0;
+    let uncertain = 0;
+    $progressText.textContent = `Проверено 0 / ${tracks.length}`;
     try {
-        const response = await fetch('/api/preview_matches', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ tracks, services }),
-        });
-        if (!response.ok) {
-            const body = await response.json();
-            throw new Error(body.detail || 'Предпросмотр не удался');
-        }
-        const data = await response.json();
-        let uncertain = 0;
-        for (const result of data.matches) {
-            const best = result.candidates?.[0];
-            if (best) {
-                if (best.score < 68) uncertain++;
-                updateTrackStatus(result.track_id, 'matched', 0, '', '', false, best);
-            } else {
-                uncertain++;
-                updateTrackStatus(result.track_id, 'error', 0, 'Совпадений не найдено');
+        // Limit pending work. A cancelled preview never schedules the remaining batches.
+        while (processed < tracks.length) {
+            const batch = tracks.slice(processed, processed + 3);
+            rows.slice(processed, processed + batch.length).forEach(index => updateTrackStatus(index, 'searching', 0));
+            const data = await requestJson('/api/preview_matches', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({tracks: batch, services, min_confidence: minConfidence}),
+                signal: previewing.signal,
+            });
+            if (data.matches?.length !== batch.length) throw new Error('Неполный ответ сервера');
+            for (const result of data.matches) {
+                const best = result.candidates.find(item => item.eligible) || result.candidates[0];
+                if (!best?.eligible || best.score < 68) uncertain++;
+                if (best) {
+                    updateTrackStatus(rows[processed], 'matched', 0, '', '', false, best);
+                } else {
+                    updateTrackStatus(rows[processed], 'error', 0, result.error || 'Совпадений не найдено');
+                }
+                processed++;
             }
+            $progressText.textContent = `Проверено ${processed} / ${tracks.length}`;
         }
         showToast(
-            uncertain
-                ? `Проверка завершена: сомнительных совпадений ${uncertain}. Их можно снять с загрузки.`
-                : 'Все проверенные совпадения выглядят уверенно.',
+            uncertain ? `Сомнительных совпадений: ${uncertain}. Их можно снять с загрузки.` : 'Все проверенные совпадения выглядят уверенно.',
             uncertain ? 'warning' : 'success'
         );
     } catch (error) {
-        showToast(`Ошибка предпросмотра: ${error.message}`, 'error');
+        const aborted = previewing.signal.aborted;
+        for (const row of rows.slice(processed, processed + 3)) {
+            updateTrackStatus(row, aborted ? 'cancelled' : 'error', 0, error.message);
+        }
+        showToast(aborted ? 'Проверка остановлена.' : `Ошибка предпросмотра: ${error.message}`, aborted ? 'info' : 'error');
     } finally {
-        $btnPreview.disabled = false;
+        previewing = null;
+        $btnPreview.textContent = 'Проверить совпадения';
+        syncControls();
     }
 }
 
@@ -569,8 +813,19 @@ async function selectFolder() {
 
 // ─── Утилиты UI ────────────────────────────────────────────────────────────
 
+function syncControls() {
+    const busy = Boolean(lookupController || previewing || isDownloading);
+    for (const control of [$btnAnalyze, $url, $refresh, $btnPreview, $btnDownload, document.getElementById('recent-button'), document.getElementById('open-snapshot')]) {
+        control.disabled = busy;
+    }
+    document.getElementById('btn-folder').disabled = isDownloading;
+    document.querySelectorAll('.track-checkbox, #select-all, #select-none').forEach(el => { el.disabled = isDownloading; });
+}
+
 function setLoading(loading) {
-    $btnAnalyze.disabled = loading;
+    syncControls();
+    $btnAnalyze.disabled = isDownloading || Boolean(previewing);
+    document.getElementById('search-action').textContent = loading ? 'Отмена' : 'Поиск';
     $spinner.classList.toggle('hidden', !loading);
     if (loading) {
         $btnAnalyze.querySelector('svg').classList.add('animate-spin');
@@ -582,9 +837,7 @@ function setLoading(loading) {
 function showError(message) {
     $errorText.textContent = message;
     $errorContainer.classList.remove('hidden');
-    $playlistInfo.classList.add('hidden');
-    $tracksContainer.classList.add('hidden');
-    $bottomBar.classList.add('hidden');
+    window.scrollTo(0, 0);
 }
 
 function hideError() {
@@ -605,6 +858,7 @@ function escapeAttribute(text) {
 }
 
 function safeImageUrl(url) {
+    if (!url) return '';
     try {
         const parsed = new URL(String(url || ''), window.location.origin);
         return parsed.protocol === 'https:' || parsed.origin === window.location.origin
@@ -695,55 +949,56 @@ function openParachuteModal(tracks) {
     $counter.textContent = `${tracks.length} трек(ов)`;
 
     tracks.forEach((track) => {
+        const index = allTracks.indexOf(track);
         const item = document.createElement('div');
         item.className = 'parachute-item';
-        item.id = `parachute-item-${track.id}`;
+        item.id = `parachute-item-${index}`;
 
         item.innerHTML = `
             <div class="flex items-center gap-3">
-                <img src="${escapeAttribute(safeImageUrl(track.cover_url))}" alt=""
+                <img loading="lazy" decoding="async" ${safeImageUrl(track.cover_url) ? 'src="' + escapeAttribute(safeImageUrl(track.cover_url)) + '"' : ''} alt=""
                      class="w-10 h-10 rounded-lg object-cover flex-shrink-0 bg-white/5"
                      onerror="this.style.display='none'">
                 <div class="flex-1 min-w-0">
                     <p class="text-sm font-medium text-white truncate">${escapeHtml(track.title)}</p>
                     <p class="text-xs text-white/50 truncate">${escapeHtml(track.artist)} · ${escapeHtml(track.album)}</p>
                 </div>
-                <div id="parachute-badge-${track.id}" class="flex-shrink-0">
+                <div id="parachute-badge-${index}" class="flex-shrink-0">
                     <span class="status-badge bg-yellow-500/15 text-yellow-300">🪂 Парашют</span>
                 </div>
             </div>
 
-            <div class="parachute-actions" id="parachute-actions-${track.id}">
-                <button class="parachute-btn btn-green" onclick="parachuteRetry('${track.id}')">
+            <div class="parachute-actions" id="parachute-actions-${index}">
+                <button class="parachute-btn btn-green" onclick="parachuteRetry('${index}')">
                     🔄 Повторный поиск
                 </button>
-                <button class="parachute-btn btn-blue" onclick="parachuteToggleCustom('${track.id}')">
+                <button class="parachute-btn btn-blue" onclick="parachuteToggleCustom('${index}')">
                     ✏️ Ввести название
                 </button>
-                <button class="parachute-btn btn-purple" onclick="parachuteToggleUrl('${track.id}')">
+                <button class="parachute-btn btn-purple" onclick="parachuteToggleUrl('${index}')">
                     🔗 Указать ссылку
                 </button>
             </div>
 
             <!-- Раскрывающийся блок: кастомное название -->
-            <div id="parachute-custom-${track.id}" style="display:none;">
+            <div id="parachute-custom-${index}" style="display:none;">
                 <div class="parachute-expand">
                     <div class="flex gap-2 mb-2">
-                        <input type="text" id="parachute-artist-${track.id}" placeholder="Исполнитель" value="${escapeHtml(track.artist)}">
-                        <input type="text" id="parachute-title-${track.id}" placeholder="Название" value="${escapeHtml(track.title)}">
+                        <input type="text" id="parachute-artist-${index}" placeholder="Исполнитель" value="${escapeHtml(track.artist)}">
+                        <input type="text" id="parachute-title-${index}" placeholder="Название" value="${escapeHtml(track.title)}">
                     </div>
-                    <button class="parachute-btn btn-green" onclick="parachuteRetryCustom('${track.id}')">
+                    <button class="parachute-btn btn-green" onclick="parachuteRetryCustom('${index}')">
                         🔍 Искать по этим данным
                     </button>
                 </div>
             </div>
 
             <!-- Раскрывающийся блок: URL -->
-            <div id="parachute-url-${track.id}" style="display:none;">
+            <div id="parachute-url-${index}" style="display:none;">
                 <div class="parachute-expand">
                     <div class="flex gap-2">
-                        <input type="text" id="parachute-url-input-${track.id}" placeholder="Вставьте ссылку (YouTube, SoundCloud, прямая ссылка на mp3)" style="flex:1;">
-                        <button class="parachute-btn btn-purple" onclick="parachuteDownloadUrl('${track.id}')">
+                        <input type="text" id="parachute-url-input-${index}" placeholder="Вставьте ссылку (YouTube, SoundCloud, прямая ссылка на mp3)" style="flex:1;">
+                        <button class="parachute-btn btn-purple" onclick="parachuteDownloadUrl('${index}')">
                             ⬇ Скачать
                         </button>
                     </div>
@@ -751,7 +1006,7 @@ function openParachuteModal(tracks) {
             </div>
 
             <!-- Статус -->
-            <div class="parachute-status" id="parachute-status-${track.id}"></div>
+            <div class="parachute-status" id="parachute-status-${index}"></div>
         `;
 
         $list.appendChild(item);
@@ -794,8 +1049,8 @@ function connectParachuteWs() {
             return;
         }
 
-        const trackId = msg.track_id;
-        if (!trackId) return;
+        const trackId = msg.row_index;
+        if (trackId == null) return;
 
         const $status = document.getElementById(`parachute-status-${trackId}`);
         const $badge = document.getElementById(`parachute-badge-${trackId}`);
@@ -903,7 +1158,7 @@ function parachuteToggleUrl(trackId) {
 }
 
 function getTrackDataById(trackId) {
-    return allTracks.find(t => t.id === trackId) || null;
+    return allTracks[trackId] || null;
 }
 
 function parachuteRetry(trackId) {
@@ -915,6 +1170,7 @@ function parachuteRetry(trackId) {
     parachuteWs.send(JSON.stringify({
         action: 'retry',
         track: track,
+        row_index: Number(trackId),
         services: selectedServices,
         job_id: currentJobId || '',
         bitrate: document.getElementById('audio-bitrate')?.value || '192',
@@ -941,6 +1197,7 @@ function parachuteRetryCustom(trackId) {
     parachuteWs.send(JSON.stringify({
         action: 'retry',
         track: track,
+        row_index: Number(trackId),
         services: selectedServices,
         custom_artist: customArtist,
         custom_title: customTitle,
@@ -965,6 +1222,7 @@ function parachuteDownloadUrl(trackId) {
     parachuteWs.send(JSON.stringify({
         action: 'download_url',
         track: track,
+        row_index: Number(trackId),
         url: url,
         job_id: currentJobId || '',
         bitrate: document.getElementById('audio-bitrate')?.value || '192',
@@ -986,7 +1244,7 @@ function saveSettings() {
         fetchMode: document.getElementById('fetch-mode')?.value,
         services: Array.from(document.querySelectorAll('.service-cb:checked')).map(cb => cb.value),
     };
-    localStorage.setItem('smd-settings-v3', JSON.stringify(settings));
+    try { localStorage.setItem('smd-settings-v3', JSON.stringify(settings)); } catch (_) { /* Private window */ }
 }
 
 function loadSettings() {
@@ -1006,7 +1264,7 @@ function loadSettings() {
             });
         }
     } catch (_) {
-        localStorage.removeItem('smd-settings-v3');
+        // A corrupt or inaccessible local store should not block startup.
     }
 }
 
@@ -1016,6 +1274,8 @@ async function loadSystemStatus() {
     try {
         const response = await fetch('/api/system');
         const data = await response.json();
+        if (data.downloads_dir) $savePathLabel.textContent = data.downloads_dir;
+        if (data.max_tracks) maxTracks = data.max_tracks;
         const ffmpeg = data.ffmpeg ? 'FFmpeg ✓' : 'FFmpeg ✗';
         const deno = data.deno ? 'Deno ✓' : 'Deno —';
         element.textContent = `${ffmpeg} · ${deno} · Python ${data.python}`;

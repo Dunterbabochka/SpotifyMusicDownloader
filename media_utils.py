@@ -109,9 +109,6 @@ def embed_mp3_metadata(
         "TSRC",
         "TPUB",
         "WOAS",
-        "COMM",
-        "USLT",
-        "APIC",
     ):
         tags.delall(prefix)
 
@@ -142,9 +139,12 @@ def embed_mp3_metadata(
         tags.add(WOAS(url=track.spotify_url))
     if source_url:
         tags.add(COMM(encoding=3, lang="eng", desc="Audio source", text=source_url))
+    # Keep embedded lyrics, artwork and comments when no replacement was obtained.
     if lyrics:
+        tags.delall("USLT")
         tags.add(USLT(encoding=3, lang="eng", desc="", text=lyrics))
     if cover_data:
+        tags.delall("APIC")
         mime = "image/png" if cover_data[:4] == b"\x89PNG" else "image/jpeg"
         tags.add(
             APIC(

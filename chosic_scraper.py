@@ -2,6 +2,7 @@
 chosic_scraper.py — Получение данных плейлиста через chosic.com.
 """
 
+import hashlib
 import logging
 import time
 from typing import Any
@@ -65,6 +66,7 @@ def fetch_playlist_tracks_chosic(playlist_url: str) -> tuple[str, str, str, list
     tracks = []
 
     try:
+        driver.set_page_load_timeout(20)
         driver.get("https://www.chosic.com/spotify-playlist-exporter/")
 
         # Ждем загрузки инпута
@@ -138,7 +140,7 @@ def fetch_playlist_tracks_chosic(playlist_url: str) -> tuple[str, str, str, list
                 continue
 
             cells = row.find_all(["td", "th"])
-            if not cells or len(cells) < max(col_song, col_artist, col_duration, col_album):
+            if len(cells) <= max(col_song, col_artist):
                 continue
 
             title = (
@@ -148,15 +150,18 @@ def fetch_playlist_tracks_chosic(playlist_url: str) -> tuple[str, str, str, list
             album = cells[col_album].text.strip() if col_album < len(cells) else ""
             duration_str = cells[col_duration].text.strip() if col_duration < len(cells) else "0:00"
 
-            if not title:
+            if not title or not artist:
                 continue
 
-            track_id = f"chosic_track_{i}"
+            identity = "\n".join((artist, title, album, duration_str)).casefold()
+            track_id = "chosic_" + hashlib.sha256(identity.encode()).hexdigest()[:24]
             duration_ms = _parse_duration(duration_str)
 
             tracks.append(
                 {
                     "id": track_id,
+                    "playlist_name": playlist_name,
+                    "playlist_position": i + 1,
                     "title": title,
                     "artist": artist,
                     "album": album,

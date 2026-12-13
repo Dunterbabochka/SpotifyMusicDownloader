@@ -18,6 +18,7 @@ FORBIDDEN_WORDS = {
     "cover",
     "clean",
     "censored",
+    "edit",
     "instrumental",
     "karaoke",
     "live",
@@ -36,12 +37,54 @@ FORBIDDEN_WORDS = {
     "type beat",
 }
 
+# A high total score alone is not enough: a matching artist and duration can
+# otherwise hide an unrelated title. These gates are deliberately independent
+# from the user-configurable total-confidence threshold.
+MIN_TITLE_MATCH = 70.0
+MIN_ARTIST_MATCH = 40.0
+
 
 def normalize(value: str) -> str:
     value = unicodedata.normalize("NFKD", str(value)).casefold()
     value = "".join(char for char in value if not unicodedata.combining(char))
     value = re.sub(r"[^a-zа-яё0-9]+", " ", value)
     return re.sub(r"\s+", " ", value).strip()
+
+
+def contains_match_term(value: str, term: str) -> bool:
+    """Match a modifier as a whole word or phrase, never as a substring.
+
+    For example, ``live`` must not be found inside ``Toliver``.
+    """
+    normalized_value = normalize(value)
+    normalized_term = normalize(term)
+    if not normalized_value or not normalized_term:
+        return False
+    return f" {normalized_term} " in f" {normalized_value} "
+
+
+def _title_core(value: str) -> str:
+    """Remove uploader noise and featuring credits, keep real modifiers."""
+    value = re.sub(
+        r"\s*[\(\[]\s*(?:feat(?:uring)?|ft\.?|with)\b.*?[\)\]]",
+        "",
+        str(value),
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
+        r"\s+(?:feat(?:uring)?|ft\.?)\s+.+$",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
+        r"\s*(?:[-–—:]\s*)?(?:official\s+(?:music\s+)?(?:video|audio)|"
+        r"official\s+visualizer|lyrics?(?:\s+video)?|visualizer)\s*$",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    )
+    return value.strip()
 
 
 def _ratio(left: str, right: str) -> float:
@@ -60,12 +103,52 @@ def _artist_score(track: TrackInfo, candidate: CandidateInfo) -> float:
     return min(100.0, primary * 0.8 + others * 0.2)
 
 
+def candidate_eligibility_reasons(
+    track: TrackInfo,
+    candidate: CandidateInfo,
+    min_confidence: float,
+    *,
+    require_confidence: bool = True,
+) -> list[str]:
+    """Explain why a scored candidate may not be safely downloaded."""
+    details = candidate.details
+    reasons: list[str] = []
+    # Provider implementations normally score candidates first. Keep this
+    # predicate compatible with custom providers that return only a score.
+    if not details:
+        if require_confidence and candidate.score < min_confidence:
+            reasons.append("total confidence is below the configured threshold")
+        return reasons
+    if require_confidence and candidate.score < min_confidence:
+        reasons.append("total confidence is below the configured threshold")
+    if float(details.get("title") or 0) < MIN_TITLE_MATCH:
+        reasons.append(f"title match is below {MIN_TITLE_MATCH:.0f}%")
+    if float(details.get("artist") or 0) < MIN_ARTIST_MATCH:
+        reasons.append(f"artist match is below {MIN_ARTIST_MATCH:.0f}%")
+    forbidden = details.get("forbidden_terms") or []
+    if forbidden:
+        reasons.append(f"unexpected modifier: {', '.join(map(str, forbidden))}")
+    missing = details.get("missing_required_terms") or []
+    if missing:
+        reasons.append(f"missing title modifier: {', '.join(map(str, missing))}")
+    return reasons
+
+
+def is_candidate_eligible(
+    track: TrackInfo, candidate: CandidateInfo, min_confidence: float
+) -> bool:
+    """Return whether a candidate is safe for the normal download path."""
+    return not candidate_eligibility_reasons(track, candidate, min_confidence)
+
+
+def is_candidate_plausible(track: TrackInfo, candidate: CandidateInfo) -> bool:
+    """Return whether a candidate is safe enough for the opt-in parachute path."""
+    return not candidate_eligibility_reasons(track, candidate, 0, require_confidence=False)
+
+
 def score_candidate(track: TrackInfo, candidate: CandidateInfo) -> CandidateInfo:
     """Score title, artists, album, duration and suspicious modifiers."""
-    title_score = max(
-        _ratio(track.title, candidate.title),
-        _ratio(f"{track.artist} {track.title}", candidate.title),
-    )
+    title_score = _ratio(_title_core(track.title), _title_core(candidate.title))
     artist_score = _artist_score(track, candidate)
     album_score = _ratio(track.album, candidate.album) if candidate.album else 0.0
 
@@ -74,15 +157,15 @@ def score_candidate(track: TrackInfo, candidate: CandidateInfo) -> CandidateInfo
         difference = abs(target_duration - candidate.duration)
         duration_score = math.exp(-0.10 * difference) * 100
     else:
+        difference = None
         duration_score = 50.0
 
-    normalized_track_title = normalize(track.title)
-    normalized_candidate = normalize(candidate.title)
-    forbidden = [
-        word
-        for word in FORBIDDEN_WORDS
-        if normalize(word) in normalized_candidate and normalize(word) not in normalized_track_title
+    target_modifiers = [word for word in FORBIDDEN_WORDS if contains_match_term(track.title, word)]
+    candidate_modifiers = [
+        word for word in FORBIDDEN_WORDS if contains_match_term(candidate.title, word)
     ]
+    forbidden = sorted(set(candidate_modifiers) - set(target_modifiers))
+    missing_required = sorted(set(target_modifiers) - set(candidate_modifiers))
     penalty = min(40.0, len(forbidden) * 14.0)
 
     weighted = title_score * 0.46 + artist_score * 0.32 + duration_score * 0.18 + album_score * 0.04
@@ -109,11 +192,54 @@ def score_candidate(track: TrackInfo, candidate: CandidateInfo) -> CandidateInfo
         "title": round(title_score, 1),
         "artist": round(artist_score, 1),
         "duration": round(duration_score, 1),
+        "duration_delta_seconds": round(difference, 1) if difference is not None else None,
         "album": round(album_score, 1),
         "penalty": round(penalty, 1),
+        "forbidden_terms": forbidden,
+        "required_terms": sorted(target_modifiers),
+        "missing_required_terms": missing_required,
         "explicit": explicit_adjustment,
+        "verified_bonus": 4.0 if candidate.verified else 0.0,
     }
     return candidate
+
+
+def explain_candidate(
+    track: TrackInfo,
+    candidate: CandidateInfo,
+    min_confidence: float,
+) -> str:
+    """Return a compact, human-readable explanation of a candidate score."""
+    details = candidate.details
+    parts = [
+        f"оценка {candidate.score:.1f}% (порог {min_confidence:.1f}%)",
+        f"название {float(details.get('title') or 0):.1f}%",
+        f"исполнитель {float(details.get('artist') or 0):.1f}%",
+    ]
+    duration_delta = details.get("duration_delta_seconds")
+    if duration_delta is None:
+        parts.append("длительность кандидата неизвестна")
+    else:
+        parts.append(f"разница длительности {float(duration_delta):.1f} с")
+    if candidate.verified:
+        parts.append("верифицированный источник +4")
+    explicit_adjustment = float(details.get("explicit") or 0)
+    if explicit_adjustment > 0:
+        parts.append("explicit совпадает +6")
+    elif explicit_adjustment < 0:
+        parts.append("explicit не совпадает −24")
+    forbidden = details.get("forbidden_terms") or []
+    if forbidden:
+        parts.append(f"штраф за модификаторы: {', '.join(map(str, forbidden))}")
+    missing = details.get("missing_required_terms") or []
+    if missing:
+        parts.append(f"не хватает версии: {', '.join(map(str, missing))}")
+    verdict = (
+        "подходит для обычного скачивания"
+        if is_candidate_eligible(track, candidate, min_confidence)
+        else "не подходит для обычного скачивания"
+    )
+    return "; ".join([*parts, verdict])
 
 
 def rank_candidates(track: TrackInfo, candidates: list[CandidateInfo]) -> list[CandidateInfo]:

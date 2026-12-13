@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from pathlib import Path
 
 from models import DownloadOutcome, TrackInfo
@@ -26,10 +27,15 @@ def create_m3u8(
     lines = ["#EXTM3U"]
     for track, outcome in successful:
         duration = round(track.duration_ms / 1000) if track.duration_ms else -1
-        lines.append(f"#EXTINF:{duration},{track.artist} - {track.title}")
-        lines.append(outcome.filename.replace("/", os.sep))
+        label = " ".join(f"{track.artist} - {track.title}".splitlines())
+        lines.append(f"#EXTINF:{duration},{label}")
+        filename = outcome.filename.replace("/", os.sep)
+        lines.append(f".{os.sep}{filename}" if filename.startswith("#") else filename)
 
-    temporary = destination.with_suffix(".m3u8.tmp")
-    temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(temporary, destination)
+    temporary = destination.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        temporary.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
     return destination

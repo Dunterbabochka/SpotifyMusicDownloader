@@ -26,16 +26,19 @@ class DownloadArchive:
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
             return value if isinstance(value, dict) else {}
-        except (FileNotFoundError, OSError, json.JSONDecodeError):
+        except (OSError, ValueError):
             return {}
 
     def find(self, track: TrackInfo) -> Path | None:
         with self._lock:
             entry = self._load().get(track.id)
-            if not entry:
+            if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
                 return None
-            path = Path(entry.get("path", "")).resolve()
-            if not path.is_relative_to(self.output_dir):
+            try:
+                path = Path(entry["path"]).resolve()
+            except (OSError, ValueError):
+                return None
+            if path.suffix.casefold() != ".mp3" or not path.is_relative_to(self.output_dir):
                 return None
             return path if path.is_file() else None
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -15,9 +16,10 @@ from fastapi.responses import JSONResponse
 from platformdirs import user_data_path
 
 BASE_DIR = Path(__file__).resolve().parent
+APPLICATION_DIR = Path(sys.executable).parent if getattr(sys, "frozen", False) else BASE_DIR
 STATIC_DIR = BASE_DIR / "static"
 COOKIES_FILE = (
-    Path(os.getenv("SMD_COOKIES_FILE", str(BASE_DIR / "cookies.txt"))).expanduser().resolve()
+    Path(os.getenv("SMD_COOKIES_FILE", str(APPLICATION_DIR / "cookies.txt"))).expanduser().resolve()
 )
 
 

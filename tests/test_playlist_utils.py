@@ -24,3 +24,12 @@ def test_create_m3u_preserves_playlist_order(tmp_path: Path):
     content = path.read_text(encoding="utf-8")
     assert content.index("First") < content.index("Second")
     assert "#EXTINF:61" in content
+
+
+def test_m3u_escapes_control_lines(tmp_path):
+    track = TrackInfo(id="1", title="Song\n#Fake", artist="Singer")
+    result = DownloadOutcome(track_id="1", status="done", filename="#song.mp3")
+    path = create_m3u8(tmp_path, "Name", [(track, result)])
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 3
+    assert not lines[-1].startswith("#")

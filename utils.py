@@ -19,9 +19,12 @@ WINDOWS_RESERVED_NAMES = {
 }
 
 SPOTIFY_URL_RE = re.compile(
-    r"^https://open\.spotify\.com/(?:intl-[a-z]{2}/)?"
-    r"(track|playlist|album)/([A-Za-z0-9]+)(?:[/?#].*)?$",
-    re.IGNORECASE,
+    r"https://open\.spotify\.com/(?:intl-[a-z]{2}(?:-[a-z]{2})?/)?(?:embed/)?"
+    r"(track|playlist|album)/([a-z0-9]{22})/?(?:[?#][^\s]*)?",
+    re.IGNORECASE | re.ASCII,
+)
+SPOTIFY_URI_RE = re.compile(
+    r"spotify:(track|playlist|album):([a-z0-9]{22})", re.IGNORECASE | re.ASCII
 )
 
 
@@ -65,9 +68,11 @@ def parse_duration_str(dur_str: str) -> int:
 def validate_spotify_url(url: str) -> str:
     """Return a normalized supported Spotify URL or raise ``ValueError``."""
     normalized = str(url).strip()
-    if not SPOTIFY_URL_RE.fullmatch(normalized):
-        raise ValueError("Поддерживаются ссылки Spotify на трек, альбом или плейлист.")
-    return normalized
+    match = SPOTIFY_URL_RE.fullmatch(normalized) or SPOTIFY_URI_RE.fullmatch(normalized)
+    if not match:
+        raise ValueError("Нужна полная ссылка или URI Spotify на трек, альбом или плейлист.")
+    kind, identifier = match.groups()
+    return f"https://open.spotify.com/{kind.lower()}/{identifier}"
 
 
 def safe_child_path(base: Path, relative: str) -> Path:

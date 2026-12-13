@@ -4,14 +4,43 @@ mp3party.py — Резервный источник: поиск и скачив�
 
 import asyncio
 import difflib
+import logging
 import re
 import unicodedata
 import urllib.parse
+from dataclasses import dataclass, field
+from typing import Any
 
 import aiohttp
 from bs4 import BeautifulSoup
 
+from matching import contains_match_term
 from utils import parse_duration_str
+
+logger = logging.getLogger(__name__)
+MAX_MP3_BYTES = 128 * 1024 * 1024
+
+
+@dataclass
+class MP3PartyDownloadResult:
+    """Structured MP3Party result suitable for a shareable diagnostic report."""
+
+    downloaded: bool = False
+    selected: dict[str, Any] | None = None
+    queries: list[dict[str, Any]] = field(default_factory=list)
+    candidates: list[dict[str, Any]] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+    duration_tolerance: float = 10.0
+
+    def diagnostic(self) -> dict[str, Any]:
+        return {
+            "source": "mp3party",
+            "status": "selected" if self.downloaded else "no_match",
+            "queries": self.queries,
+            "candidates": self.candidates,
+            "errors": self.errors,
+            "duration_tolerance": self.duration_tolerance,
+        }
 
 
 def _clean_title_for_search(title: str) -> str:
@@ -33,53 +62,72 @@ def _clean_title_for_search(title: str) -> str:
     return cleaned
 
 
-async def download_chunk(session, url, headers, begin, end):
-    chunk_headers = headers.copy()
-    chunk_headers["Range"] = f"bytes={begin}-{end}"
+async def _read_limited(response, limit: int) -> bytes:
+    if response.content_length is not None and response.content_length > limit:
+        raise ValueError("MP3 превышает допустимый размер.")
+    data = bytearray()
+    async for chunk in response.content.iter_chunked(64 * 1024):
+        if len(data) + len(chunk) > limit:
+            raise ValueError("MP3 превышает допустимый размер.")
+        data.extend(chunk)
+    return bytes(data)
+
+
+async def download_chunk(session, url, headers, begin, end, size):
+    chunk_headers = {**headers, "Range": f"bytes={begin}-{end}"}
     async with session.get(
         url, headers=chunk_headers, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True
     ) as resp:
-        if resp.status in (200, 206):
-            return await resp.read()
-        else:
-            raise Exception(f"HTTP {resp.status} for range {begin}-{end}")
+        expected = f"bytes {begin}-{end}/{size}"
+        if resp.status != 206 or resp.headers.get("Content-Range") != expected:
+            raise ValueError(f"Сервер не подтвердил диапазон {begin}-{end}.")
+        data = await _read_limited(resp, end - begin + 1)
+        if len(data) != end - begin + 1:
+            raise ValueError("Неполный фрагмент MP3.")
+        return data
 
 
 async def fast_download(session, url, headers, num_chunks=8):
+    headers = {**headers, "Accept-Encoding": "identity"}
+    size = 0
     try:
-        # Проверяем поддержку Range запросов для многопоточного скачивания
-        test_headers = headers.copy()
-        test_headers["Range"] = "bytes=0-1"
-        async with session.get(url, headers=test_headers, allow_redirects=True, timeout=10) as resp:
-            content_range = resp.headers.get("Content-Range")
-            if resp.status == 206 and content_range:
-                match = re.search(r"/(\d+)$", content_range)
+        # Release the probe connection before scheduling parts on the same host.
+        async with session.get(
+            url, headers={**headers, "Range": "bytes=0-1"}, allow_redirects=True, timeout=10
+        ) as resp:
+            if resp.status == 200:
+                return await _read_limited(resp, MAX_MP3_BYTES)
+            if resp.status == 206:
+                match = re.fullmatch(r"bytes 0-1/(\d+)", resp.headers.get("Content-Range", ""))
                 if match:
                     size = int(match.group(1))
-                    if size > 50000:
-                        chunk_size = size // num_chunks
-                        tasks = []
-                        for i in range(num_chunks):
-                            begin = i * chunk_size
-                            end = begin + chunk_size - 1 if i < num_chunks - 1 else size - 1
-                            tasks.append(download_chunk(session, url, headers, begin, end))
+        if size > MAX_MP3_BYTES:
+            return None
+        if size > 50_000 and 1 < num_chunks <= 16:
+            tasks = [
+                download_chunk(
+                    session,
+                    url,
+                    headers,
+                    i * size // num_chunks,
+                    (i + 1) * size // num_chunks - 1,
+                    size,
+                )
+                for i in range(num_chunks)
+            ]
+            parts = await asyncio.gather(*tasks, return_exceptions=True)
+            if all(isinstance(part, bytes) for part in parts):
+                return b"".join(parts)
+    except (TimeoutError, aiohttp.ClientError, ValueError):
+        logger.debug("Range download failed", exc_info=True)
 
-                        parts = await asyncio.gather(*tasks, return_exceptions=True)
-                        if all(not isinstance(p, Exception) for p in parts):
-                            return b"".join(parts)
-                        else:
-                            for p in parts:
-                                if isinstance(p, Exception):
-                                    print(f"[mp3party] ⚠️ Ошибка чанка: {p}")
-    except Exception as e:
-        print(f"[mp3party] ⚠️ Параллельное скачивание недоступно ({e})")
-
-    # Fallback: обычная загрузка
     async with session.get(
         url, headers=headers, timeout=aiohttp.ClientTimeout(total=60), allow_redirects=True
     ) as resp:
         if resp.status == 200:
-            return await resp.read()
+            data = await _read_limited(resp, size or MAX_MP3_BYTES)
+            if not size or len(data) == size:
+                return data
     return None
 
 
@@ -89,14 +137,17 @@ async def fallback_download_mp3party(
     output_path,
     target_duration: float,
     bad_words: list,
-) -> bool:
+    duration_tolerance: float = 10.0,
+) -> MP3PartyDownloadResult:
     """
     Шаг 6 (последняя инстанция): Ищет и скачивает трек с mp3party.net.
     Парсит HTML поиска, фильтрует по названию и длительности,
     скачивает mp3 напрямую.
-    Возвращает True если файл успешно сохранён, иначе False.
+    Возвращает структурированный результат с выбранными и отклонёнными кандидатами.
     """
     # Используем только первого исполнителя для поиска, чтобы повысить релевантность
+    result = MP3PartyDownloadResult()
+    result.duration_tolerance = duration_tolerance
     primary_artist = artist.split(",")[0].split("&")[0].strip()
 
     # Очищаем название: убираем скобки (with ..., feat. ...) и диакритику
@@ -125,8 +176,8 @@ async def fallback_download_mp3party(
         "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
     }
 
-    spotify_title_lower = title.lower()
     clean_title_lower = clean_title.lower()
+    required_modifiers = [word for word in bad_words if contains_match_term(title, word)]
 
     try:
         async with aiohttp.ClientSession() as session:
@@ -135,12 +186,21 @@ async def fallback_download_mp3party(
             used_query = search_queries[0]
             for q_idx, query in enumerate(search_queries):
                 cur_url = f"https://mp3party.net/search?q={urllib.parse.quote_plus(query)}"
-                print(f"🌐 [mp3party] Поиск ({q_idx + 1}/{len(search_queries)}): {cur_url}")
+                query_report: dict[str, Any] = {
+                    "query": query,
+                    "url": cur_url,
+                    "status": "requested",
+                    "results": 0,
+                }
+                result.queries.append(query_report)
+                logger.info(f"🌐 [mp3party] Поиск ({q_idx + 1}/{len(search_queries)}): {cur_url}")
                 async with session.get(
                     cur_url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)
                 ) as resp:
                     if resp.status != 200:
-                        print(f"[mp3party] ❌ HTTP {resp.status}")
+                        query_report["status"] = "http_error"
+                        query_report["http_status"] = resp.status
+                        logger.info(f"[mp3party] ❌ HTTP {resp.status}")
                         continue
                     html = await resp.text()
 
@@ -151,18 +211,21 @@ async def fallback_download_mp3party(
 
                 if track_links:
                     used_query = query
+                    query_report["status"] = "results"
+                    query_report["results"] = len(track_links)
                     break
                 else:
-                    print(f"[mp3party] ⚠️ Ничего не найдено по запросу: {query}")
+                    query_report["status"] = "empty"
+                    logger.info(f"[mp3party] ⚠️ Ничего не найдено по запросу: {query}")
 
             if not track_links:
-                print("[mp3party] ❌ Треки не найдены ни по одному запросу")
-                return False
+                logger.info("[mp3party] ❌ Треки не найдены ни по одному запросу")
+                return result
 
-            print(f"[mp3party] Найдено {len(track_links)} результатов (запрос: {used_query})")
+            logger.info(f"[mp3party] Найдено {len(track_links)} результатов (запрос: {used_query})")
 
             # ── 3. Перебираем кандидатов ──
-            for link in track_links[:5]:
+            for link in track_links[:12]:
                 link_text = link.get_text(strip=True)
                 link_href = link.get("href", "")
 
@@ -170,16 +233,42 @@ async def fallback_download_mp3party(
                 if not match:
                     continue
                 track_id = match.group(1)
+                candidate_report: dict[str, Any] = {
+                    "title": link_text,
+                    "url": f"https://mp3party.net/music/{track_id}",
+                    "duration": 0,
+                    "similarity": 0,
+                    "decision": "inspecting",
+                    "reason": "",
+                }
+                result.candidates.append(candidate_report)
 
                 # Фильтр: слова-паразиты
                 link_text_lower = link_text.lower()
+                candidate_modifiers = [
+                    word for word in bad_words if contains_match_term(link_text, word)
+                ]
                 bad_found = False
-                for word in bad_words:
-                    if word in link_text_lower and word not in spotify_title_lower:
-                        print(f"[mp3party] ❌ Отклонено ('{word}'): {link_text}")
+                for word in candidate_modifiers:
+                    if word not in required_modifiers:
+                        candidate_report["decision"] = "rejected"
+                        candidate_report["reason"] = f"запрещённый модификатор: {word}"
+                        logger.info(f"[mp3party] ❌ Отклонено ('{word}'): {link_text}")
                         bad_found = True
                         break
                 if bad_found:
+                    continue
+                missing_modifiers = [
+                    word for word in required_modifiers if word not in candidate_modifiers
+                ]
+                if missing_modifiers:
+                    candidate_report["decision"] = "rejected"
+                    candidate_report["reason"] = (
+                        "не совпадает версия трека: отсутствует " + ", ".join(missing_modifiers)
+                    )
+                    logger.info(
+                        f"[mp3party] ❌ Не совпадает версия ({', '.join(missing_modifiers)}): {link_text}"
+                    )
                     continue
 
                 # Фильтр: схожесть названия (>50% или содержит основные слова)
@@ -189,6 +278,7 @@ async def fallback_download_mp3party(
                 sim_full = difflib.SequenceMatcher(None, link_text_lower, expected_full).ratio()
                 sim_clean = difflib.SequenceMatcher(None, link_text_lower, expected_clean).ratio()
                 sim = max(sim_full, sim_clean)
+                candidate_report["similarity"] = round(sim * 100, 1)
 
                 primary_artist_lower = primary_artist.lower()
 
@@ -200,7 +290,9 @@ async def fallback_download_mp3party(
                 )
 
                 if (not is_substring_match) and (sim < 0.5):
-                    print(f"[mp3party] ❌ Низкая схожесть ({sim:.2f}): {link_text}")
+                    candidate_report["decision"] = "rejected"
+                    candidate_report["reason"] = "сходство названия ниже 50%"
+                    logger.info(f"[mp3party] ❌ Низкая схожесть ({sim:.2f}): {link_text}")
                     continue
 
                 # Фильтр: длительность
@@ -217,21 +309,28 @@ async def fallback_download_mp3party(
 
                 if dur_text and target_duration > 0:
                     track_dur = parse_duration_str(dur_text)
-                    if track_dur > 0 and abs(track_dur - target_duration) > 10:
-                        print(
+                    candidate_report["duration"] = track_dur
+                    if track_dur > 0 and abs(track_dur - target_duration) > duration_tolerance:
+                        candidate_report["decision"] = "rejected"
+                        candidate_report["reason"] = (
+                            f"разница длительности {abs(track_dur - target_duration):.1f} с больше допуска {duration_tolerance:.1f} с"
+                        )
+                        logger.info(
                             f"[mp3party] ❌ Длительность не совпадает: {dur_text} ({track_dur}с) vs {target_duration:.0f}с | {link_text}"
                         )
                         continue
 
-                print(f"[mp3party] ✅ Кандидат прошёл фильтры: {link_text} (ID: {track_id})")
+                logger.info(f"[mp3party] ✅ Кандидат прошёл фильтры: {link_text} (ID: {track_id})")
 
                 # ── 4. Скачиваем mp3 ──
+                candidate_report["decision"] = "download_attempt"
+                candidate_report["reason"] = "прошёл фильтры названия и длительности"
                 track_url = f"https://mp3party.net/music/{track_id}"
                 try:
                     async with session.get(track_url, headers=headers, timeout=15) as _:
                         pass
                 except Exception as e:
-                    print(f"[mp3party] ⚠️ Ошибка при загрузке страницы трека: {e}")
+                    logger.info(f"[mp3party] ⚠️ Ошибка при загрузке страницы трека: {e}")
 
                 api_url = "https://mp3party.net/song_permissions/"
                 api_headers = {
@@ -259,7 +358,7 @@ async def fallback_download_mp3party(
                                 if cdn_dl:
                                     urls_to_try.append(cdn_dl)
                 except Exception as e:
-                    print(f"[mp3party] ⚠️ Ошибка API song_permissions: {e}")
+                    logger.info(f"[mp3party] ⚠️ Ошибка API song_permissions: {e}")
 
                 urls_to_try = list(dict.fromkeys(urls_to_try))
                 dl_headers = {**headers, "Referer": "https://mp3party.net/"}
@@ -267,36 +366,47 @@ async def fallback_download_mp3party(
                 data = None
                 for url in urls_to_try:
                     try:
-                        print(f"[mp3party] ⬇️  Пробую (в несколько потоков): {url}")
+                        logger.debug("Trying MP3Party download for track %s", track_id)
                         chunk = await fast_download(session, url, dl_headers, num_chunks=8)
 
                         if chunk and len(chunk) > 50000:
                             data = chunk
-                            print(f"[mp3party] ✅ Получен файл: {len(chunk) // 1024} KB")
+                            logger.info(f"[mp3party] ✅ Получен файл: {len(chunk) // 1024} KB")
                             break
                         elif chunk:
-                            print(
+                            logger.info(
                                 f"[mp3party] ⚠️ Слишком маленький ({len(chunk)} байт), пробую следующий URL"
                             )
                         else:
-                            print("[mp3party] ⚠️ Файл не получен")
+                            logger.info("[mp3party] ⚠️ Файл не получен")
                     except Exception as dl_err:
-                        print(f"[mp3party] ⚠️ Ошибка загрузки: {dl_err}")
+                        logger.info(f"[mp3party] ⚠️ Ошибка загрузки: {dl_err}")
 
                 if not data or len(data) < 50000:
-                    print(
+                    candidate_report["decision"] = "download_failed"
+                    candidate_report["reason"] = "не удалось получить MP3 размером не менее 50 КБ"
+                    logger.info(
                         f"[mp3party] ❌ Не удалось скачать файл (data={len(data) if data else 0} байт)"
                     )
                     continue
 
                 await asyncio.to_thread(output_path.write_bytes, data)
 
-                print(f"[mp3party] ✅ Скачан: {output_path.name} ({len(data) // 1024} KB)")
-                return True
+                logger.info(f"[mp3party] ✅ Скачан: {output_path.name} ({len(data) // 1024} KB)")
+                candidate_report["decision"] = "selected"
+                candidate_report["reason"] = "файл скачан; ожидается проверка аудио"
+                candidate_report["file_size_bytes"] = len(data)
+                result.downloaded = True
+                result.selected = {
+                    **candidate_report,
+                    "query": used_query,
+                }
+                return result
 
-            print("[mp3party] ❌ Ни один кандидат не прошёл фильтры")
-            return False
+            logger.info("[mp3party] ❌ Ни один кандидат не прошёл фильтры")
+            return result
 
     except Exception as e:
-        print(f"[mp3party] ❌ Ошибка: {e}")
-        return False
+        logger.info(f"[mp3party] ❌ Ошибка: {e}")
+        result.errors.append(str(e))
+        return result

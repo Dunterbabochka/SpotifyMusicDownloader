@@ -5,60 +5,11 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Spotify Music Downloader</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%231DB954'/%3E%3Cpath fill='white' d='M13 8v12a4 4 0 1 0 2 3V13l8-2v7a4 4 0 1 0 2 3V5z'/%3E%3C/svg%3E">
     <meta name="description"
         content="Скачивайте плейлисты Spotify в MP3 с обложками и тегами. Бесплатно и без регистрации.">
 
-    <!-- Tailwind CSS v3 CDN -->
-    <script src="https://cdn.tailwindcss.com"></script>
-    <script>
-        tailwind.config = {
-            darkMode: 'class',
-            theme: {
-                extend: {
-                    colors: {
-                        spotify: {
-                            green: '#1DB954',
-                            dark: '#121212',
-                            card: '#181818',
-                            hover: '#282828',
-                            light: '#b3b3b3',
-                            surface: '#1a1a2e',
-                        }
-                    },
-                    fontFamily: {
-                        sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
-                    },
-                    animation: {
-                        'pulse-slow': 'pulse 3s cubic-bezier(0.4, 0, 0.6, 1) infinite',
-                        'slide-up': 'slideUp 0.5s ease-out forwards',
-                        'fade-in': 'fadeIn 0.4s ease-out forwards',
-                        'shimmer': 'shimmer 2s linear infinite',
-                    },
-                    keyframes: {
-                        slideUp: {
-                            '0%': { transform: 'translateY(30px)', opacity: '0' },
-                            '100%': { transform: 'translateY(0)', opacity: '1' },
-                        },
-                        fadeIn: {
-                            '0%': { opacity: '0' },
-                            '100%': { opacity: '1' },
-                        },
-                        shimmer: {
-                            '0%': { backgroundPosition: '-200% 0' },
-                            '100%': { backgroundPosition: '200% 0' },
-                        }
-                    }
-                }
-            }
-        }
-    </script>
-
-    <!-- Google Fonts: Inter -->
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap"
-        rel="stylesheet">
-
+    <link rel="stylesheet" href="/utilities.css?v=4">
     <style>
         /* Скрываем стандартный скроллбар, оставляем тонкий кастомный */
         ::-webkit-scrollbar {
@@ -449,6 +400,61 @@
             background: rgba(255, 255, 255, 0.12);
             color: white;
         }
+        .btn-spotify { color: #04280f; }
+        button:disabled { cursor: not-allowed; opacity: .55; }
+        button:focus-visible, a:focus-visible { outline: 2px solid #1ed760; outline-offset: 3px; }
+        #playlist-url { padding-right: 40px; }
+        #playlist-info > .glass { flex-wrap: wrap; }
+        #playlist-info .playlist-actions { flex-wrap: wrap; gap: 4px; }
+        #playlist-info .playlist-summary { min-width: min(250px, 100%); }
+        .search-hit {
+            display: flex; align-items: center; gap: 12px; text-align: left;
+            padding: 12px 16px; border-radius: 12px; background: #ffffff08; width: 100%;
+        }
+        .search-hit:hover { background: #ffffff12; }
+        .search-hit .hit-label { color: #51da80; font-size: 12px; margin-left: auto; }
+        #playlist-count, #selected-count { color: #a7aaa9; }
+        #welcome-screen { padding-block: clamp(32px, 9vh, 100px); }
+        #playlist-info .playlist-actions { width: 100%; }
+        .track-row { content-visibility: auto; contain-intrinsic-size: auto 65px; }
+        .track-row[hidden] { display: none; }
+        .track-row .progress-bar-container { max-width: 24%; }
+        #tracks-list .track-row:first-child { border-top: 0; }
+        #toast-container { pointer-events: none; max-width: calc(100vw - 32px); }
+        .toast { background-color: #1b2221; }
+        @media (max-width: 960px) {
+            header > div { flex-direction: column; align-items: stretch !important; }
+            header > div > :first-child { display: none; }
+            .search-tools { flex-wrap: wrap; gap: 6px; }
+            .search-tools > :first-child { min-width: 200px; }
+            .search-tools button, #bottom-bar button { padding: 0 12px; font-size: 12px; height: 40px; }
+            #bottom-bar .flex { flex-wrap: wrap; gap: 8px; }
+            #bottom-bar > div { padding: 10px 12px; }
+            #playlist-info > .glass { gap: 10px; padding: 14px; }
+            #services-menu { max-height: 65vh; max-width: calc(100vw - 32px); }
+            .track-row { gap: 8px; padding: 12px; }
+            .track-row .progress-bar-container { display: none; }
+        }
+        @media (max-width: 680px) {
+            .search-tools > :first-child { flex-basis: 100%; }
+            .search-tools { justify-content: space-between; }
+            .search-tools button { padding: 0 8px; }
+            header .save-folder { display: none; }
+            #playlist-cover { width: 52px; height: 52px; }
+            #playlist-info .playlist-summary { min-width: 0; }
+            #playlist-info .playlist-actions { width: 100%; }
+            .track-row > span, .track-row > img { display: none; }
+            .track-row > [id^="status-"] { flex-direction: column; width: auto; max-width: 110px; }
+            .track-row > [id^="download-btn-"]:empty { display: none; }
+            .track-row > [id^="download-btn-"] { width: 18px; }
+            main { padding-bottom: 175px !important; }
+            #bottom-bar .flex { gap: 6px; }
+            #bottom-bar button { padding: 0 8px; }
+            #timer-text { display: none; }
+        }
+        @media (prefers-reduced-motion: reduce) {
+            * { animation-duration: .01ms !important; transition-duration: .01ms !important; }
+        }
     </style>
 </head>
 
@@ -473,11 +479,11 @@
             </div>
 
             <!-- Поле ввода URL -->
-            <div class="flex-1 flex flex-col gap-2">
-                <div class="flex gap-3">
-                    <div class="flex-1 relative">
+            <div class="flex-1 min-w-0 flex flex-col gap-2">
+                <div class="search-tools flex gap-3">
+                    <div class="flex-1 min-w-0 relative">
                         <input id="playlist-url" type="text"
-                            placeholder="Введите ссылку на Spotify плейлист или трек..."
+                            placeholder="Ссылка Spotify или название" aria-label="Ссылка Spotify или название плейлиста" maxlength="4096" autocomplete="off"
                             class="w-full h-12 px-4 rounded-xl bg-white/5 border border-white/10 text-white placeholder-white/30 text-sm focus:outline-none focus:border-spotify-green/50 focus:ring-1 focus:ring-spotify-green/30 transition-all duration-300">
                         <div id="input-spinner" class="hidden absolute right-3 top-1/2 -translate-y-1/2">
                             <div class="spinner"></div>
@@ -486,7 +492,7 @@
 
 
 
-                    <button onclick="selectFolder()"
+                    <button id="btn-folder" onclick="selectFolder()"
                         class="h-12 px-4 rounded-xl bg-white/5 border border-white/10 text-white hover:bg-white/10 transition flex items-center gap-2 flex-shrink-0"
                         title="Выбрать папку для сохранения">
                         📁 Выбрать папку
@@ -498,7 +504,7 @@
                             <path stroke-linecap="round" stroke-linejoin="round"
                                 d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
                         </svg>
-                        Поиск
+                        <span id="search-action">Поиск</span>
                     </button>
 
                     <div class="relative">
@@ -585,10 +591,9 @@
                     </div>
                 </div>
                 <!-- Метка пути сохранения -->
-                <div class="flex items-center gap-2 px-1">
+                <div class="save-folder flex min-w-0 items-center gap-2 px-1">
                     <span class="text-xs text-white/50">Сохраняем в:</span>
-                    <span id="save-path-label" class="text-xs text-spotify-green truncate" style="max-width: 400px;">По
-                        умолчанию (Рабочий стол/SpotifyDownloads)</span>
+                    <span id="save-path-label" class="text-xs text-spotify-green truncate" style="max-width: 400px;">По умолчанию</span>
                 </div>
             </div>
         </div>
@@ -596,6 +601,19 @@
 
     <!-- ═══════════════ MAIN CONTENT ═══════════════ -->
     <main class="max-w-5xl mx-auto px-4 pt-6 pb-32">
+
+        <div id="error-container" class="hidden glass rounded-xl p-4 mb-4" role="alert">
+            <p id="error-text" class="text-red-300 text-sm"></p>
+        </div>
+        <section id="search-results" class="hidden mb-6" aria-label="Поиск плейлистов">
+            <div class="flex items-center justify-between gap-3 mb-3">
+                <h2 id="search-title" class="text-base font-semibold">Недавние</h2>
+                <a id="open-search" class="hidden text-spotify-green text-sm" target="_blank" rel="noopener noreferrer">Открыть в Spotify ↗</a>
+                <button id="close-search" class="hidden text-sm text-spotify-light hover:text-white">Закрыть</button>
+            </div>
+            <div id="search-list" class="grid gap-2 sm:grid-cols-2"></div>
+            <p id="search-note" class="text-sm text-spotify-light mt-3" role="status"></p>
+        </section>
 
         <!-- Приветственный экран (до анализа) -->
         <div id="welcome-screen" class="flex flex-col items-center justify-center py-24 animate-fade-in">
@@ -607,32 +625,35 @@
                         d="M9 9l10.5-3m0 6.553v3.75a2.25 2.25 0 01-1.632 2.163l-1.32.377a1.803 1.803 0 11-.99-3.467l2.31-.66a2.25 2.25 0 001.632-2.163zm0 0V2.25L9 5.25v10.303m0 0v3.75a2.25 2.25 0 01-1.632 2.163l-1.32.377a1.803 1.803 0 01-.99-3.467l2.31-.66A2.25 2.25 0 009 15.553z" />
                 </svg>
             </div>
-            <h2 class="text-2xl font-bold mb-2">Скачайте свою музыку</h2>
+            <h2 class="text-2xl font-bold mb-2">Найдите плейлист</h2>
             <p class="text-spotify-light text-sm text-center max-w-md leading-relaxed">
-                Вставьте ссылку на плейлист Spotify в поле выше.<br>
-                Мы найдём треки, скачаем их в MP3 и пропишем все теги.
+                Введите название или вставьте ссылку на плейлист, альбом или трек Spotify. Ранее открытые списки доступны и без сети.
             </p>
+            <button id="open-snapshot" class="mt-4 text-sm text-spotify-green hover:text-white">Открыть список из файла JSON</button>
+            <input id="snapshot-file" type="file" accept=".json,application/json" hidden>
         </div>
 
         <!-- Информация о плейлисте -->
         <div id="playlist-info" class="hidden mb-6 animate-slide-up">
             <div class="glass rounded-2xl p-5 flex items-center gap-5">
-                <img id="playlist-cover" src="" alt="" class="w-20 h-20 rounded-xl object-cover shadow-lg" />
-                <div class="flex-1 min-w-0">
+                <img id="playlist-cover" alt="" class="w-20 h-20 rounded-xl object-cover shadow-lg" />
+                <div class="playlist-summary flex-1 min-w-0">
                     <h2 id="playlist-name" class="text-xl font-bold truncate"></h2>
                     <p id="playlist-owner" class="text-spotify-light text-sm mt-0.5"></p>
                     <p id="playlist-count" class="text-spotify-light/60 text-xs mt-1"></p>
                 </div>
-                <div class="flex items-center gap-3 flex-shrink-0">
+                <div class="playlist-actions flex items-center">
+                    <button id="btn-refresh" class="text-xs text-spotify-light hover:text-white px-3 py-1.5">Обновить</button>
+                    <button id="save-snapshot" title="Сохранить весь список без аудио и обложек" class="text-xs text-spotify-light hover:text-white px-3 py-1.5">Сохранить JSON</button>
                     <button id="btn-preview" onclick="previewMatches()"
                         class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
                         Проверить совпадения
                     </button>
-                    <button onclick="toggleAll(true)"
+                    <button id="select-all" onclick="toggleAll(true)"
                         class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
                         Выбрать все
                     </button>
-                    <button onclick="toggleAll(false)"
+                    <button id="select-none" onclick="toggleAll(false)"
                         class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
                         Снять все
                     </button>
@@ -640,7 +661,7 @@
                         <label
                             class="flex items-center gap-2 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition relative">
                             <input type="checkbox" id="cb-parachute" class="custom-checkbox" checked>
-                            <span class="text-xs text-spotify-light">Скачивать "парашут"</span>
+                            <span class="text-xs text-spotify-light">Режим «парашют»</span>
                         </label>
                         <div class="group relative flex items-center ml-1">
                             <span
@@ -649,8 +670,8 @@
                             </span>
                             <div
                                 class="invisible opacity-0 group-hover:visible group-hover:opacity-100 absolute bottom-full -right-2 mb-2 w-[220px] p-2 bg-[#181818] border border-white/10 rounded-lg text-xs text-white/90 shadow-xl z-[100] text-center transition-all duration-200 pointer-events-none">
-                                Если нормальная версия не найдена, доступная версия (ремикс, кавер) скачается в папку
-                                «парашут».
+                                Если источник недоступен или строгая проверка не пройдена, но найдено
+                                достаточно похожее название и исполнитель, файл попадёт в папку «парашут».
                             </div>
                         </div>
                     </div>
@@ -660,24 +681,18 @@
 
         <!-- Список треков -->
         <div id="tracks-container" class="hidden">
+            <div class="flex items-center gap-3 mb-3">
+                <input type="search" id="track-filter" aria-label="Поиск по трекам" placeholder="Трек, исполнитель или альбом"
+                    class="min-w-0 flex-1 h-10 px-4 rounded-xl bg-white/5 border border-white/10 text-sm focus:outline-none focus:border-spotify-green/50">
+                <span id="filter-info" class="text-xs text-spotify-light" role="status"></span>
+                <button id="recent-button" class="text-sm text-spotify-green">Недавние</button>
+            </div>
+            <p id="playlist-notice" class="hidden text-sm text-yellow-300 mb-3" role="status"></p>
             <div id="tracks-list" class="glass rounded-2xl overflow-hidden divide-y divide-white/5">
                 <!-- Треки добавляются динамически через JS -->
             </div>
         </div>
 
-        <!-- Ошибка -->
-        <div id="error-container" class="hidden animate-slide-up">
-            <div class="glass rounded-2xl p-6 border-red-500/20 text-center">
-                <div class="w-12 h-12 rounded-full bg-red-500/10 flex items-center justify-center mx-auto mb-3">
-                    <svg class="w-6 h-6 text-red-400" fill="none" stroke="currentColor" stroke-width="2"
-                        viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round"
-                            d="M12 9v3.75m9-.75a9 9 0 11-18 0 9 9 0 0118 0zm-9 3.75h.008v.008H12v-.008z" />
-                    </svg>
-                </div>
-                <p id="error-text" class="text-red-300 text-sm"></p>
-            </div>
-        </div>
     </main>
 
     <!-- ═══════════════ BOTTOM BAR ═══════════════ -->
@@ -709,7 +724,7 @@
 
                 <div class="flex items-center gap-3">
                     <a id="download-report" href="#" class="hidden text-xs text-spotify-green hover:text-white transition">
-                        Скачать отчёт
+                        Скачать отчёт диагностики
                     </a>
                     <span id="selected-count" class="text-spotify-light/60 text-xs"></span>
                 </div>
@@ -725,7 +740,7 @@
                     <span class="text-2xl">🪂</span>
                     <div>
                         <h3 class="text-lg font-bold">Треки-парашюты</h3>
-                        <p class="text-xs text-white/50 mt-0.5">Эти треки были скачаны в режиме «парашют». Вы можете повторить поиск или указать ссылку.</p>
+                    <p class="text-xs text-white/50 mt-0.5">Обычный путь не сработал, поэтому эти треки скачаны с дополнительной проверкой. Повторите поиск или укажите ссылку.</p>
                     </div>
                 </div>
                 <button class="close-modal-btn" onclick="closeParachuteModal()">
@@ -745,9 +760,9 @@
     </div>
 
     <!-- ═══════════════ ТОСТ-УВЕДОМЛЕНИЯ ═══════════════ -->
-    <div id="toast-container" class="fixed top-20 right-4 z-[100] flex flex-col gap-2"></div>
+    <div id="toast-container" aria-live="polite" class="fixed top-20 right-4 z-[100] flex flex-col gap-2"></div>
 
-    <script src="/app.js?v=3.0.0-beta.2"></script>
+    <script src="/app.js?v=4"></script>
 </body>
 
 </html>

@@ -39,5 +39,8 @@ jobs:
           python -m ruff check .
           python -m ruff format --check .
 
+      - name: Check browser script
+        run: node --check static/app.js
+
       - name: Test
         run: python -m pytest -q
