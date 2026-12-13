@@ -273,7 +273,7 @@ class YtDlpAudioProvider(AudioProvider):
 
     async def candidates(self, track: TrackInfo) -> list[CandidateInfo]:
         cache_payload = {
-            "version": 5,
+            "version": 7,
             "service": self.service.value,
             "id": track.id,
             "title": track.title,

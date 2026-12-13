@@ -90,3 +90,37 @@ def test_retry_receives_original_row_index(client, monkeypatch):
         for index in (0, 3):
             socket.send_json({"action": "retry", "track": TRACK, "row_index": index})
             assert socket.receive_json()["row_index"] == index
+
+
+def test_strict_check_requested_for_download_and_both_retry_paths(client, monkeypatch):
+    requested = []
+
+    async def download(track, socket, *args, require_audio_match, **kwargs):
+        requested.append(("search", require_audio_match))
+        await socket.send_json({"status": "error", "track_id": track.id})
+        return DownloadOutcome(track_id=track.id, status="error")
+
+    async def direct(track, url, socket, *args, require_audio_match, **kwargs):
+        requested.append(("url", require_audio_match))
+        await socket.send_json({"status": "error", "track_id": track.id})
+        return DownloadOutcome(track_id=track.id, status="error")
+
+    monkeypatch.setattr(api, "download_track", download)
+    monkeypatch.setattr(api, "download_by_url", direct)
+    with client.websocket_connect("/ws/download") as socket:
+        socket.send_json({"tracks": [TRACK], "require_audio_match": True})
+        for _ in range(4):
+            if socket.receive_json()["status"] == "all_done":
+                break
+    with client.websocket_connect("/ws/parachute") as socket:
+        for action in ("retry", "download_url"):
+            socket.send_json(
+                {
+                    "action": action,
+                    "url": "https://example.com/song.mp3",
+                    "track": TRACK,
+                    "require_audio_match": True,
+                }
+            )
+            assert socket.receive_json()["status"] == "error"
+    assert requested == [("search", True), ("search", True), ("url", True)]

@@ -431,6 +431,7 @@ function startDownload() {
             bitrate: bitrate,
             embed_lyrics: embedLyrics || generateLrc,
             generate_lrc: generateLrc,
+            require_audio_match: document.getElementById('cb-require-audio').checked,
             create_m3u: createM3u,
         }));
     };
@@ -485,7 +486,8 @@ function startDownload() {
             msg.is_parachute,
             msg.candidate,
             msg.source,
-            msg.skipped
+            msg.skipped,
+            msg.audio_match
         );
 
         // Обновляем глобальный прогресс
@@ -605,7 +607,8 @@ function updateTrackStatus(
     is_parachute,
     candidate = null,
     source = '',
-    skipped = false
+    skipped = false,
+    audioMatch = null
 ) {
     const $status = document.getElementById(`status-${trackId}`);
     const $progressContainer = document.getElementById(`progress-container-${trackId}`);
@@ -658,6 +661,10 @@ function updateTrackStatus(
             if ($progressBar) $progressBar.style.width = '100%';
             break;
 
+        case 'verifying':
+            $status.innerHTML = '<span class="status-badge bg-sky-500/20 text-sky-300">Сверка звука…</span>';
+            break;
+
         case 'validating':
             $status.innerHTML = `<span class="status-badge bg-sky-500/20 text-sky-300">✓ Проверка...</span>`;
             if ($progressBar) $progressBar.style.width = '100%';
@@ -679,7 +686,13 @@ function updateTrackStatus(
             const sourceBadge = finalSource
                 ? `<span class="text-[10px] text-white/40 ml-1" title="${escapeAttribute(candidate?.title || '')}">${escapeHtml(finalSource)}</span>`
                 : '';
-            $status.innerHTML = `<span class="status-badge bg-green-500/20 text-green-300">✓ ${skipped ? 'На диске' : 'Готово'}${parachuteIcon}</span>${sourceBadge}`;
+            const confirmed = audioMatch === 'matched';
+            const badge = confirmed ? '✓ Звук совпал' : 'Без сверки';
+            const detail = (skipped ? 'Файл уже на диске. ' : '') + (confirmed
+                ? 'Запись совпала с фрагментом Spotify.'
+                : 'Сверка с фрагментом Spotify недоступна. Проверьте запись на слух.');
+            const colors = confirmed ? 'bg-green-500/20 text-green-300' : 'bg-yellow-500/15 text-yellow-300';
+            $status.innerHTML = `<span class="status-badge ${colors}" title="${detail}">${badge}${parachuteIcon}</span>${sourceBadge}`;
             if ($progressBar) $progressBar.style.width = '100%';
             if (filename) {
                 const encodedFilename = filename.split('/').map(encodeURIComponent).join('/');
@@ -780,7 +793,7 @@ async function previewMatches() {
             $progressText.textContent = `Проверено ${processed} / ${tracks.length}`;
         }
         showToast(
-            uncertain ? `Сомнительных совпадений: ${uncertain}. Их можно снять с загрузки.` : 'Все проверенные совпадения выглядят уверенно.',
+            uncertain ? `Сомнительных совпадений: ${uncertain}. Их можно снять с загрузки.` : 'Метаданные совпадают. Звук проверяется при скачивании.',
             uncertain ? 'warning' : 'success'
         );
     } catch (error) {
@@ -791,7 +804,7 @@ async function previewMatches() {
         showToast(aborted ? 'Проверка остановлена.' : `Ошибка предпросмотра: ${error.message}`, aborted ? 'info' : 'error');
     } finally {
         previewing = null;
-        $btnPreview.textContent = 'Проверить совпадения';
+        $btnPreview.textContent = 'Сравнить метаданные';
         syncControls();
     }
 }
@@ -1070,6 +1083,9 @@ function connectParachuteWs() {
             case 'tagging':
                 $status.innerHTML = '<span class="text-purple-300">🏷 Запись тегов...</span>';
                 break;
+            case 'verifying':
+                $status.innerHTML = '<span class="text-sky-300">Сверка звука с фрагментом Spotify…</span>';
+                break;
             case 'validating':
                 $status.innerHTML = '<span class="text-sky-300">✓ Проверка файла...</span>';
                 break;
@@ -1080,7 +1096,9 @@ function connectParachuteWs() {
                 $status.innerHTML = '<span class="text-fuchsia-300">♫ Поиск текста...</span>';
                 break;
             case 'done':
-                $status.innerHTML = '<span class="text-green-300">✅ Успешно скачан!</span>';
+                $status.innerHTML = msg.audio_match === 'matched'
+                    ? '<span class="text-green-300">✓ Звук совпал с фрагментом Spotify</span>'
+                    : '<span class="text-yellow-300">Сохранено без сверки звука</span>';
                 if ($badge) $badge.innerHTML = '<span class="status-badge bg-green-500/20 text-green-300">✓ Готово</span>';
                 if ($actions) $actions.style.display = 'none';
                 // Скрыть раскрывающиеся панели
@@ -1097,7 +1115,9 @@ function connectParachuteWs() {
                     msg.filename,
                     false,
                     msg.candidate,
-                    msg.source
+                    msg.source,
+                    msg.skipped,
+                    msg.audio_match
                 );
                 // Убираем из downloadedFiles как парашют
                 if (downloadedFiles[trackId]) {
@@ -1176,6 +1196,7 @@ function parachuteRetry(trackId) {
         bitrate: document.getElementById('audio-bitrate')?.value || '192',
         embed_lyrics: document.getElementById('cb-lyrics')?.checked || false,
         generate_lrc: document.getElementById('cb-lrc')?.checked || false,
+        require_audio_match: document.getElementById('cb-require-audio').checked,
         output_template: document.getElementById('output-template')?.value.trim() || '{artists} - {title}',
     }));
 }
@@ -1205,6 +1226,7 @@ function parachuteRetryCustom(trackId) {
         bitrate: document.getElementById('audio-bitrate')?.value || '192',
         embed_lyrics: document.getElementById('cb-lyrics')?.checked || false,
         generate_lrc: document.getElementById('cb-lrc')?.checked || false,
+        require_audio_match: document.getElementById('cb-require-audio').checked,
         output_template: document.getElementById('output-template')?.value.trim() || '{artists} - {title}',
     }));
 }
@@ -1228,6 +1250,7 @@ function parachuteDownloadUrl(trackId) {
         bitrate: document.getElementById('audio-bitrate')?.value || '192',
         embed_lyrics: document.getElementById('cb-lyrics')?.checked || false,
         generate_lrc: document.getElementById('cb-lrc')?.checked || false,
+        require_audio_match: document.getElementById('cb-require-audio').checked,
         output_template: document.getElementById('output-template')?.value.trim() || '{artists} - {title}',
     }));
 }
@@ -1239,6 +1262,7 @@ function saveSettings() {
         minConfidence: document.getElementById('min-confidence')?.value,
         bitrate: document.getElementById('audio-bitrate')?.value,
         lyrics: document.getElementById('cb-lyrics')?.checked,
+        requireAudioMatch: document.getElementById('cb-require-audio').checked,
         lrc: document.getElementById('cb-lrc')?.checked,
         m3u: document.getElementById('cb-m3u')?.checked,
         fetchMode: document.getElementById('fetch-mode')?.value,
@@ -1255,6 +1279,7 @@ function loadSettings() {
         if (settings.minConfidence) document.getElementById('min-confidence').value = settings.minConfidence;
         if (settings.bitrate) document.getElementById('audio-bitrate').value = settings.bitrate;
         if (typeof settings.lyrics === 'boolean') document.getElementById('cb-lyrics').checked = settings.lyrics;
+        if (typeof settings.requireAudioMatch === 'boolean') document.getElementById('cb-require-audio').checked = settings.requireAudioMatch;
         if (typeof settings.lrc === 'boolean') document.getElementById('cb-lrc').checked = settings.lrc;
         if (typeof settings.m3u === 'boolean') document.getElementById('cb-m3u').checked = settings.m3u;
         if (settings.fetchMode) document.getElementById('fetch-mode').value = settings.fetchMode;

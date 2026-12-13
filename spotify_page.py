@@ -87,14 +87,18 @@ def _playlist_track(row: dict) -> dict | None:
     }
 
 
-def parse_page(html: bytes, kind: str, identifier: str) -> PublicPage:
+def _entity(html: bytes, kind: str, identifier: str) -> dict:
     # Select only the requested entity. Recommendations on the same page are unrelated.
     scripts = SoupStrainer("script", id="initialState")
     script = BeautifulSoup(html, "html.parser", parse_only=scripts).find("script")
     if not script or not script.string:
         raise ValueError("Нет открытых данных Spotify.")
     state = json.loads(base64.b64decode(script.string))
-    entity = state["entities"]["items"][f"spotify:{kind}:{identifier}"]
+    return state["entities"]["items"][f"spotify:{kind}:{identifier}"]
+
+
+def parse_page(html: bytes, kind: str, identifier: str) -> PublicPage:
+    entity = _entity(html, kind, identifier)
     name = entity["name"]
     if kind == "track":
         track = _track(entity)
@@ -132,9 +136,7 @@ def parse_page(html: bytes, kind: str, identifier: str) -> PublicPage:
     )
 
 
-def fetch_public_page(url: str) -> PublicPage:
-    url = validate_spotify_url(url)
-    kind, identifier = url.split("/")[-2:]
+def _page_bytes(url: str) -> bytes:
     with requests.get(url, timeout=(4, 9), stream=True, allow_redirects=False) as response:
         if response.status_code != 200:
             raise ValueError(f"Spotify HTTP {response.status_code}")
@@ -143,4 +145,31 @@ def fetch_public_page(url: str) -> PublicPage:
             data.extend(chunk)
             if len(data) > 16 * 1024 * 1024:
                 raise ValueError("Слишком большая страница Spotify.")
-    return parse_page(bytes(data), kind, identifier)
+    return bytes(data)
+
+
+def fetch_public_page(url: str) -> PublicPage:
+    url = validate_spotify_url(url)
+    kind, identifier = url.split("/")[-2:]
+    return parse_page(_page_bytes(url), kind, identifier)
+
+
+def fetch_preview(track_id: str) -> bytes | None:
+    """Return only the public reference clip associated with this exact Spotify ID."""
+    url = validate_spotify_url(f"spotify:track:{track_id}")
+    entity = _entity(_page_bytes(url), "track", track_id)
+    previews = (entity.get("previews") or {}).get("audioPreviews") or {}
+    for item in previews.get("items") or []:
+        clip = item.get("url") or ""
+        if not clip.startswith("https://p.scdn.co/mp3-preview/"):
+            continue
+        with requests.get(clip, timeout=(3, 5), stream=True, allow_redirects=False) as response:
+            if response.status_code != 200:
+                continue
+            data = bytearray()
+            for chunk in response.iter_content(64 * 1024):
+                data.extend(chunk)
+                if len(data) > 2_000_000:
+                    return None
+            return bytes(data)
+    return None

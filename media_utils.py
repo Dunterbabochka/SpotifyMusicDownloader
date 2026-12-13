@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,13 @@ class AudioValidationError(RuntimeError):
     """Raised when an external service returned a non-audio/corrupt file."""
 
 
+def duration_tolerance(target_duration: float, *, strict: bool = True) -> float:
+    """Keep the relaxed window narrow enough to exclude truncated recordings."""
+    if strict:
+        return max(4.0, min(10.0, target_duration * 0.05))
+    return max(5.0, min(25.0, target_duration * 0.12))
+
+
 def validate_audio(
     path: Path,
     target_duration: float = 0,
@@ -58,12 +66,13 @@ def validate_audio(
         raise AudioValidationError("Скачанный файл не является распознаваемым аудио.")
 
     duration = float(getattr(audio.info, "length", 0) or 0)
-    if duration <= 1:
+    if not math.isfinite(duration) or duration <= 1:
         raise AudioValidationError("В аудиофайле отсутствует корректный аудиопоток.")
 
     difference = abs(duration - target_duration) if target_duration else 0
-    tolerance = max(12.0, target_duration * 0.08) if target_duration else 0
-    if strict_duration and target_duration and difference > tolerance:
+    # Even the relaxed path must reject previews and incomplete transfers.
+    tolerance = duration_tolerance(target_duration, strict=strict_duration)
+    if target_duration and difference > tolerance:
         raise AudioValidationError(
             f"Длительность отличается на {difference:.0f} с "
             f"({duration:.0f} вместо {target_duration:.0f})."
@@ -74,6 +83,7 @@ def validate_audio(
         "size": size,
         "duration": round(duration, 2),
         "duration_difference": round(difference, 2),
+        "relaxed_duration": difference > duration_tolerance(target_duration),
         "bitrate": bitrate,
         "format": audio.__class__.__name__,
     }

@@ -116,6 +116,7 @@ class DownloadRequest(BaseModel):
     tracks: list[TrackInfo] = Field(min_length=1)
     services: list[AudioService] = Field(default_factory=lambda: list(AudioService))
     use_parachute: bool = True
+    require_audio_match: bool = False
     overwrite: OverwriteMode = OverwriteMode.SKIP
     output_template: str = "{artists} - {title}"
     min_confidence: float = Field(default=62.0, ge=0, le=100)
@@ -163,6 +164,7 @@ class RetryAction(StrEnum):
 
 class ParachuteRequest(BaseModel):
     action: RetryAction
+    require_audio_match: bool = False
     row_index: int | None = Field(default=None, ge=0)
     track: TrackInfo
     services: list[AudioService] = Field(default_factory=lambda: list(AudioService))

@@ -22,6 +22,22 @@ FORBIDDEN_WORDS = {
     "instrumental",
     "karaoke",
     "live",
+    "mix",
+    "bootleg",
+    "mash up",
+    "extended",
+    "slowed down",
+    "rework",
+    "flip",
+    "кавер",
+    "ускоренная",
+    "замедленная",
+    "минус",
+    "караоке",
+    "ремейк",
+    "нарезка",
+    "концертная",
+    "инструментал",
     "mashup",
     "nightcore",
     "remake",
@@ -41,13 +57,15 @@ FORBIDDEN_WORDS = {
 # otherwise hide an unrelated title. These gates are deliberately independent
 # from the user-configurable total-confidence threshold.
 MIN_TITLE_MATCH = 70.0
-MIN_ARTIST_MATCH = 40.0
+MIN_ARTIST_MATCH = 55.0
 
 
 def normalize(value: str) -> str:
     value = unicodedata.normalize("NFKD", str(value)).casefold()
     value = "".join(char for char in value if not unicodedata.combining(char))
-    value = re.sub(r"[^a-zа-яё0-9]+", " ", value)
+    value = re.sub(r"[\W_]+", " ", value)
+    value = re.sub(r"\b(?:rmx|remixed|ремикс)\b", "remix", value)
+    value = re.sub(r"\b(?:spedup|speedup|speed up)\b", "sped up", value)
     return re.sub(r"\s+", " ", value).strip()
 
 
@@ -84,13 +102,40 @@ def _title_core(value: str) -> str:
         value,
         flags=re.IGNORECASE,
     )
-    return value.strip()
+    # A film title in a source credit is not the name of the composition.
+    return re.sub(
+        r"\s*[\[(](?:from|ost|ост|из к/ф|album version)\b[^\])]*[\])]",
+        "",
+        value,
+        flags=re.IGNORECASE,
+    ).strip()
+
+
+def mp3party_candidate(track: TrackInfo, data: dict) -> CandidateInfo:
+    """Split the provider's combined credit before stripping featured artists."""
+    credit = str(data.get("title") or "").strip()
+    parts = re.split(r"\s+[–—-]\s+", credit, maxsplit=1)
+    return score_candidate(
+        track,
+        CandidateInfo(
+            source="mp3party",
+            url=str(data.get("url") or ""),
+            artist=parts[0] if len(parts) == 2 else "",
+            title=parts[-1],
+            duration=float(data.get("duration") or 0),
+        ),
+    )
 
 
 def _ratio(left: str, right: str) -> float:
+    left, right = normalize(left), normalize(right)
     if not left or not right:
         return 0.0
-    return float(fuzz.WRatio(normalize(left), normalize(right)))
+    # WRatio can return 85.5 for unrelated songs sharing only "the" or "in".
+    common = set(left.split()) & set(right.split())
+    if not common.difference({"a", "an", "the", "of", "in", "and", "to", "feat", "ft"}):
+        return float(fuzz.ratio(left, right))
+    return float(fuzz.WRatio(left, right))
 
 
 def _artist_score(track: TrackInfo, candidate: CandidateInfo) -> float:
@@ -131,6 +176,12 @@ def candidate_eligibility_reasons(
     missing = details.get("missing_required_terms") or []
     if missing:
         reasons.append(f"missing title modifier: {', '.join(map(str, missing))}")
+    if details.get("explicit", 0) < 0:
+        reasons.append("clean/explicit version differs")
+    if details.get("soundtrack_conflict"):
+        reasons.append("soundtrack credit differs from Spotify album")
+    if details.get("part_conflict"):
+        reasons.append("numbered part differs from Spotify title")
     return reasons
 
 
@@ -160,10 +211,12 @@ def score_candidate(track: TrackInfo, candidate: CandidateInfo) -> CandidateInfo
         difference = None
         duration_score = 50.0
 
-    target_modifiers = [word for word in FORBIDDEN_WORDS if contains_match_term(track.title, word)]
-    candidate_modifiers = [
-        word for word in FORBIDDEN_WORDS if contains_match_term(candidate.title, word)
-    ]
+    target_modifiers = {
+        normalize(word) for word in FORBIDDEN_WORDS if contains_match_term(track.title, word)
+    }
+    candidate_modifiers = {
+        normalize(word) for word in FORBIDDEN_WORDS if contains_match_term(candidate.title, word)
+    }
     forbidden = sorted(set(candidate_modifiers) - set(target_modifiers))
     missing_required = sorted(set(target_modifiers) - set(candidate_modifiers))
     penalty = min(40.0, len(forbidden) * 14.0)
@@ -187,6 +240,17 @@ def score_candidate(track: TrackInfo, candidate: CandidateInfo) -> CandidateInfo
     )
 
     candidate.score = round(score, 1)
+    soundtrack = re.search(r"[\[(]\s*(?:ост|ost)\s+([^\])]+)", candidate.title, re.IGNORECASE)
+    if not soundtrack and re.search(r"\b(?:soundtrack|score)\b", track.album, re.I):
+        soundtrack = re.search(r"""[\[(]\s*from\s+["“]([^"”]+)["”]""", candidate.title, re.I)
+    part = r"\b(?:part|pt|часть)\s+(\d+|i{1,3}|iv|v)\b"
+    expected_part = re.findall(part, normalize(track.title))
+    actual_part = re.findall(part, normalize(candidate.title))
+    soundtrack_conflict = bool(
+        track.album
+        and soundtrack
+        and _ratio(soundtrack.group(1), f"{track.album} {track.title}") < 65
+    )
     candidate.confidence = "high" if score >= 82 else "medium" if score >= 68 else "low"
     candidate.details = {
         "title": round(title_score, 1),
@@ -200,6 +264,8 @@ def score_candidate(track: TrackInfo, candidate: CandidateInfo) -> CandidateInfo
         "missing_required_terms": missing_required,
         "explicit": explicit_adjustment,
         "verified_bonus": 4.0 if candidate.verified else 0.0,
+        "soundtrack_conflict": soundtrack_conflict,
+        "part_conflict": expected_part != actual_part,
     }
     return candidate
 

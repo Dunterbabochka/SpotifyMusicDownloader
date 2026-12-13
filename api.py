@@ -553,6 +553,7 @@ async def ws_download(websocket: WebSocket) -> None:
                         bitrate=request.bitrate.value,
                         embed_lyrics=request.embed_lyrics,
                         generate_lrc=request.generate_lrc,
+                        require_audio_match=request.require_audio_match,
                         cancel_event=job.cancel_event,
                         job_id=job.id,
                     )
@@ -729,6 +730,7 @@ async def ws_parachute(websocket: WebSocket) -> None:
                     bitrate=request.bitrate.value,
                     embed_lyrics=request.embed_lyrics,
                     generate_lrc=request.generate_lrc,
+                    require_audio_match=request.require_audio_match,
                 )
             else:
                 if not request.url.strip():
@@ -751,6 +753,7 @@ async def ws_parachute(websocket: WebSocket) -> None:
                     bitrate=request.bitrate.value,
                     embed_lyrics=request.embed_lyrics,
                     generate_lrc=request.generate_lrc,
+                    require_audio_match=request.require_audio_match,
                 )
 
             if outcome.status == "done" and request.track.spotify_url:

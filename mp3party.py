@@ -8,6 +8,7 @@ import logging
 import re
 import unicodedata
 import urllib.parse
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -138,9 +139,11 @@ async def fallback_download_mp3party(
     target_duration: float,
     bad_words: list,
     duration_tolerance: float = 10.0,
+    accept_metadata: Callable[[dict], bool] | None = None,
+    accept_audio: Callable[[dict], Awaitable[bool]] | None = None,
 ) -> MP3PartyDownloadResult:
     """
-    Шаг 6 (последняя инстанция): Ищет и скачивает трек с mp3party.net.
+    Ищет и скачивает трек с mp3party.net.
     Парсит HTML поиска, фильтрует по названию и длительности,
     скачивает mp3 напрямую.
     Возвращает структурированный результат с выбранными и отклонёнными кандидатами.
@@ -166,6 +169,11 @@ async def fallback_download_mp3party(
     search_queries.append(q_clean)
     if q_full != q_clean:
         search_queries.append(q_full)
+    # Some long titles are truncated in the catalogue. Only shorten the search
+    # query, never the Spotify title used to score and verify the resulting file.
+    words = clean_title.split()
+    if len(words) >= 5:
+        search_queries.append(f"{primary_artist} - {' '.join(words[:3])}".lower())
 
     headers = {
         "User-Agent": (
@@ -320,6 +328,9 @@ async def fallback_download_mp3party(
                         )
                         continue
 
+                if accept_metadata is not None and not accept_metadata(candidate_report):
+                    candidate_report["decision"] = "rejected"
+                    continue
                 logger.info(f"[mp3party] ✅ Кандидат прошёл фильтры: {link_text} (ID: {track_id})")
 
                 # ── 4. Скачиваем mp3 ──
@@ -391,10 +402,22 @@ async def fallback_download_mp3party(
                     continue
 
                 await asyncio.to_thread(output_path.write_bytes, data)
+                if accept_audio is not None:
+                    accepted = False
+                    try:
+                        accepted = await accept_audio(candidate_report)
+                    finally:
+                        if not accepted:
+                            output_path.unlink(missing_ok=True)
+                    if not accepted:
+                        candidate_report["decision"] = "rejected"
+                        continue
 
                 logger.info(f"[mp3party] ✅ Скачан: {output_path.name} ({len(data) // 1024} KB)")
                 candidate_report["decision"] = "selected"
-                candidate_report["reason"] = "файл скачан; ожидается проверка аудио"
+                candidate_report["reason"] = (
+                    "Файл прошёл проверку." if accept_audio else "Файл скачан."
+                )
                 candidate_report["file_size_bytes"] = len(data)
                 result.downloaded = True
                 result.selected = {

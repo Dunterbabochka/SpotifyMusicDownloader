@@ -200,6 +200,7 @@ def test_metadata_failure_does_not_corrupt_original(tmp_path, monkeypatch):
         raise OSError("failure")
 
     monkeypatch.setattr(downloader, "_tag_and_validate", fail_after_edit)
+    monkeypatch.setattr(downloader, "validate_audio", lambda *a, **kw: {"duration": 180})
     result = asyncio.run(
         downloader.download_track(
             song, FakeWebSocket(), 0, ["yt"], output_dir=tmp_path, overwrite="metadata"
@@ -224,6 +225,7 @@ def test_archive_error_is_a_warning_after_successful_tagging(tmp_path, monkeypat
 
     monkeypatch.setattr(downloader, "_tag_and_validate", tag)
     monkeypatch.setattr(downloader.DownloadArchive, "add", fail_archive)
+    monkeypatch.setattr(downloader, "validate_audio", lambda *a, **kw: {"duration": 180})
     result = asyncio.run(
         downloader.download_track(
             song, FakeWebSocket(), 0, ["yt"], output_dir=tmp_path, overwrite="metadata"
@@ -234,3 +236,80 @@ def test_archive_error_is_a_warning_after_successful_tagging(tmp_path, monkeypat
     assert original.read_bytes() == b"new metadata"
     assert "lrc" not in result.validation
     assert original.with_suffix(".lrc").read_text() == "[00:02.30]demo"
+
+
+def test_rejected_recording_is_never_tagged_and_next_candidate_wins(tmp_path, monkeypatch):
+    attempted = []
+
+    class Provider(FakeProvider):
+        async def candidates(self, track):
+            first = (await super().candidates(track))[0]
+            return [first, first.model_copy(update={"url": "https://example.com/second"})]
+
+        async def download(self, candidate, output_path, progress, cancel_event=None):
+            assert not output_path.exists()
+            attempted.append(candidate.url)
+            output_path.write_bytes(b"right" if candidate.url.endswith("second") else b"wrong")
+
+    async def tag(path, *args, **kwargs):
+        assert path.read_bytes() == b"right"
+        return {"duration": 180}
+
+    def compare(self, path):
+        return {"status": "matched" if path.read_bytes() == b"right" else "mismatch"}
+
+    monkeypatch.setattr(downloader.RecordingVerifier, "_load_reference", lambda self: object())
+    monkeypatch.setattr(downloader.RecordingVerifier, "_compare", compare)
+    monkeypatch.setattr(downloader, "validate_audio", lambda *a, **kw: {"duration": 180})
+    monkeypatch.setattr(downloader, "_tag_and_validate", tag)
+    monkeypatch.setattr(downloader, "build_providers", lambda *a: [Provider()])
+    ws = FakeWebSocket()
+    result = asyncio.run(
+        downloader.download_track(
+            _track(), ws, 0, ["yt"], True, output_dir=tmp_path, require_audio_match=True
+        )
+    )
+    assert result.status == "done"
+    assert (tmp_path / result.filename).read_bytes() == b"right"
+    assert len(attempted) == 2
+    assert result.diagnostics["attempts"][0]["audio_match"]["status"] == "mismatch"
+    assert result.validation["audio_match"]["status"] == ws.messages[-1]["audio_match"] == "matched"
+
+
+def test_rejected_recording_does_not_reappear_in_parachute_or_replace_original(
+    tmp_path, monkeypatch
+):
+    original = tmp_path / "Artist - Song.mp3"
+    original.write_bytes(b"original")
+    calls = []
+
+    def mismatch(self, path):
+        calls.append(path)
+        return {"status": "mismatch"}
+
+    monkeypatch.setattr(downloader.RecordingVerifier, "_load_reference", lambda self: object())
+    monkeypatch.setattr(downloader.RecordingVerifier, "_compare", mismatch)
+    monkeypatch.setattr(downloader, "build_providers", lambda *a: [FakeProvider()])
+    monkeypatch.setattr(downloader, "validate_audio", lambda *a, **kw: {"duration": 180})
+    result = asyncio.run(
+        downloader.download_track(
+            _track(), FakeWebSocket(), 0, ["yt"], True, output_dir=tmp_path, overwrite="force"
+        )
+    )
+    assert result.status == "error" and "не совпал" in result.error
+    assert len(calls) == 1
+    assert original.read_bytes() == b"original"
+    assert list(tmp_path.rglob("*.mp3")) == [original]
+
+
+def test_strict_mode_stops_before_provider_when_reference_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(downloader.RecordingVerifier, "_load_reference", lambda self: None)
+    calls = []
+    monkeypatch.setattr(downloader, "build_providers", lambda *a: calls.append(1))
+    outcome = asyncio.run(
+        downloader.download_track(
+            _track(), FakeWebSocket(), 0, ["yt"], output_dir=tmp_path, require_audio_match=True
+        )
+    )
+    assert outcome.status == "error" and "Spotify" in outcome.error
+    assert not calls and not list(tmp_path.rglob("*.mp3"))

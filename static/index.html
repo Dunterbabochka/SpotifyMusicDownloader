@@ -565,6 +565,13 @@
                             <label class="text-xs text-white/60 px-1.5">Минимальная уверенность, %</label>
                             <input id="min-confidence" type="number" value="62" min="0" max="100"
                                 class="w-full h-10 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50">
+                            <label class="flex items-center gap-3 cursor-pointer p-1.5 hover:bg-white/5 rounded-lg transition">
+                                <input type="checkbox" id="cb-require-audio" class="custom-checkbox" checked aria-describedby="audio-check-note">
+                                <span class="text-sm">Только при совпадении звука</span>
+                            </label>
+                            <p id="audio-check-note" class="text-xs text-white/60 px-1.5">
+                                При загрузке сверяем звук с фрагментом Spotify. Если фрагмент недоступен, с этой настройкой трек будет пропущен.
+                            </p>
                             <label class="text-xs text-white/60 px-1.5">Битрейт MP3</label>
                             <select id="audio-bitrate"
                                 class="w-full h-10 px-3 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:border-spotify-green/50">
@@ -645,9 +652,9 @@
                 <div class="playlist-actions flex items-center">
                     <button id="btn-refresh" class="text-xs text-spotify-light hover:text-white px-3 py-1.5">Обновить</button>
                     <button id="save-snapshot" title="Сохранить весь список без аудио и обложек" class="text-xs text-spotify-light hover:text-white px-3 py-1.5">Сохранить JSON</button>
-                    <button id="btn-preview" onclick="previewMatches()"
+                    <button id="btn-preview" title="Оценка по метаданным YouTube и SoundCloud. Звук проверяется при скачивании." onclick="previewMatches()"
                         class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">
-                        Проверить совпадения
+                        Сравнить метаданные
                     </button>
                     <button id="select-all" onclick="toggleAll(true)"
                         class="text-xs text-spotify-light hover:text-white transition px-3 py-1.5 rounded-lg hover:bg-white/5">

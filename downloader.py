@@ -19,6 +19,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 import config
 from archive_store import DownloadArchive
+from audio_match import RecordingVerifier
 from audio_providers import (
     DownloadCancelled,
     YtDlpAudioProvider,
@@ -31,11 +32,12 @@ from matching import (
     explain_candidate,
     is_candidate_eligible,
     is_candidate_plausible,
-    score_candidate,
+    mp3party_candidate,
 )
 from media_utils import (
     AudioValidationError,
     atomic_finalize,
+    duration_tolerance,
     embed_mp3_metadata,
     get_embedded_spotify_url,
     validate_audio,
@@ -301,6 +303,7 @@ async def download_track(
     use_parachute: bool = False,
     *,
     output_dir: Path | None = None,
+    require_audio_match: bool = False,
     overwrite: OverwriteMode | str = OverwriteMode.SKIP,
     output_template: str = "{artists} - {title}",
     min_confidence: float = 62.0,
@@ -326,9 +329,12 @@ async def download_track(
     selected_candidate: CandidateInfo | None = None
     selected_source = ""
     selection_reason = ""
+    verifier = RecordingVerifier(song, required=require_audio_match)
+    audio_match: dict[str, Any] = {}
     diagnostics: dict[str, Any] = {
         "minimum_confidence": min_confidence,
         "use_parachute": use_parachute,
+        "require_audio_match": require_audio_match,
         "provider_order": [
             *(
                 [AudioService.MP3PARTY.value]
@@ -365,11 +371,21 @@ async def download_track(
             "error": error,
             "is_parachute": is_parachute,
             "skipped": skipped,
+            "audio_match": audio_match.get("status") if status == "done" else None,
             "source": selected_source,
         }
         if candidate:
             payload["candidate"] = candidate.model_dump(mode="json")
         await _send_json(websocket, payload)
+
+    async def verify_recording(path: Path, duration: float, attempt: dict) -> None:
+        nonlocal audio_match
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelled("Задание отменено.")
+        await send_status("verifying")
+        audio_match = await verifier.verify(path, duration, attempt)
+        if cancel_event and cancel_event.is_set():
+            raise DownloadCancelled("Задание отменено.")
 
     # The existence check and publication must share the same lock, including duplicates.
     lock = _path_lock(normal_destination)
@@ -378,6 +394,11 @@ async def download_track(
         if cancel_event and cancel_event.is_set():
             raise DownloadCancelled("Задание отменено.")
 
+        if require_audio_match:
+            await send_status("verifying")
+            await verifier.prepare()
+            if cancel_event and cancel_event.is_set():
+                raise DownloadCancelled("Задание отменено.")
         archived_path = await asyncio.to_thread(archive.find, song)
         existing = archived_path or (destination if destination.is_file() else None)
         if existing and song.spotify_url:
@@ -390,7 +411,9 @@ async def download_track(
                 validation = await asyncio.to_thread(
                     validate_audio, existing, song.duration_ms / 1000, strict_duration=False
                 )
-            except AudioValidationError:
+                await verify_recording(existing, validation["duration"], validation)
+            except AudioValidationError as exc:
+                diagnostics["existing_file_rejected"] = str(exc)
                 existing = None
             else:
                 selection_reason = (
@@ -422,6 +445,10 @@ async def download_track(
         if existing and overwrite_mode == OverwriteMode.METADATA:
             # Mutagen updates files in place. Validate the edited copy before replacing the original.
             await asyncio.to_thread(shutil.copy2, existing, working_path)
+            existing_info = await asyncio.to_thread(
+                validate_audio, working_path, song.duration_ms / 1000, strict_duration=False
+            )
+            await verify_recording(working_path, existing_info["duration"], diagnostics)
             validation = await _tag_and_validate(
                 working_path,
                 song,
@@ -434,6 +461,7 @@ async def download_track(
                 raise DownloadCancelled("Задание отменено.")
             await asyncio.to_thread(atomic_finalize, working_path, existing)
             working_path = None
+            validation["audio_match"] = audio_match
             lrc_text = validation.pop("lrc", "")
             selection_reason = "Использован существующий аудиофайл; обновлены метаданные и теги."
             outcome = DownloadOutcome(
@@ -454,85 +482,74 @@ async def download_track(
         await send_status("searching")
         target_duration = song.duration_ms / 1000
 
-        # MP3Party remains the first source because it can return a native MP3.
+        # Checks run inside the provider loop so a bad first hit cannot hide a valid later one.
         if AudioService.MP3PARTY in normalized_services:
-            mp3party_result = await fallback_download_mp3party(
+
+            def accept_metadata(item: dict) -> bool:
+                if cancel_event and cancel_event.is_set():
+                    raise DownloadCancelled("Задание отменено.")
+                candidate = mp3party_candidate(song, item)
+                reasons = candidate_eligibility_reasons(song, candidate, min_confidence)
+                item["score"] = candidate.score
+                if reasons:
+                    item["reason"] = ", ".join(reasons)
+                return not reasons
+
+            async def accept_audio(item: dict) -> bool:
+                nonlocal is_parachute
+                candidate = mp3party_candidate(song, item)
+                attempt = {
+                    "source": "mp3party",
+                    "candidate": _candidate_diagnostic(song, candidate, min_confidence),
+                    "decision": "validating",
+                }
+                diagnostics["attempts"].append(attempt)
+                try:
+                    validation = await asyncio.to_thread(
+                        validate_audio,
+                        working_path,
+                        target_duration,
+                        strict_duration=not use_parachute,
+                    )
+                    await verify_recording(working_path, validation["duration"], attempt)
+                except AudioValidationError as exc:
+                    attempt.update(decision="rejected", reason=str(exc))
+                    item["reason"] = str(exc)
+                    return False
+                is_parachute = validation["relaxed_duration"]
+                attempt.update(decision="selected", reason="Файл прошёл проверку.")
+                return True
+
+            result = await fallback_download_mp3party(
                 artist=song.artist,
                 title=song.title,
                 output_path=working_path,
                 target_duration=target_duration,
                 bad_words=list(FORBIDDEN_WORDS),
-                duration_tolerance=(
-                    max(10.0, min(30.0, target_duration * 0.15)) if use_parachute else 10.0
-                ),
+                duration_tolerance=duration_tolerance(target_duration, strict=not use_parachute),
+                accept_metadata=accept_metadata,
+                accept_audio=accept_audio,
             )
-            mp3party_diagnostic = mp3party_result.diagnostic()
-            diagnostics["providers"].append(mp3party_diagnostic)
+            diagnostics["providers"].append(result.diagnostic())
             if cancel_event and cancel_event.is_set():
                 raise DownloadCancelled("Задание отменено.")
-            if mp3party_result.downloaded and mp3party_result.selected:
-                selected_data = mp3party_result.selected
-                selected_candidate = score_candidate(
-                    song,
-                    CandidateInfo(
-                        source=AudioService.MP3PARTY.value,
-                        url=str(selected_data.get("url") or ""),
-                        title=str(selected_data.get("title") or f"{song.artist} - {song.title}"),
-                        duration=float(selected_data.get("duration") or 0),
-                        score=0,
-                    ),
+            if result.downloaded and result.selected:
+                selected_candidate = mp3party_candidate(song, result.selected)
+                selected_source = AudioService.MP3PARTY.value
+                selection_reason = (
+                    "MP3Party прошёл проверку названия, исполнителя, версии и длительности."
                 )
-                selected_duration = float(selected_data.get("duration") or 0)
-                selected_delta = (
-                    abs(target_duration - selected_duration)
-                    if target_duration > 0 and selected_duration > 0
-                    else 0.0
-                )
-                mp3party_parachute = bool(use_parachute and selected_delta > 10.0)
-                attempt_diagnostic = {
-                    "source": AudioService.MP3PARTY.value,
-                    "decision": "validating",
-                    "candidate": _candidate_diagnostic(
-                        song,
-                        selected_candidate,
-                        min_confidence,
-                    ),
-                    "reason": "MP3Party имеет приоритет как источник готового MP3; кандидат прошёл фильтры.",
-                }
-                diagnostics["attempts"].append(attempt_diagnostic)
-                try:
-                    await asyncio.to_thread(
-                        validate_audio,
-                        working_path,
-                        target_duration,
-                        strict_duration=not mp3party_parachute,
-                    )
-                except AudioValidationError as exc:
-                    logger.warning("Rejected MP3Party file for %s: %s", song.title, exc)
-                    attempt_diagnostic["decision"] = "rejected"
-                    attempt_diagnostic["reason"] = f"Файл отклонён строгой проверкой аудио: {exc}"
-                    mp3party_diagnostic["status"] = "file_rejected"
-                    working_path.unlink(missing_ok=True)
-                else:
-                    is_parachute = mp3party_parachute
-                    selected_source = AudioService.MP3PARTY.value
-                    selection_reason = (
-                        "Выбран MP3Party: источник имеет приоритет для готового MP3; "
-                        "кандидат прошёл фильтры названия и версии."
-                    )
-                    if mp3party_parachute:
-                        selection_reason += (
-                            " Длительность отличается, поэтому файл помечен как «парашют»."
-                        )
-                    attempt_diagnostic["decision"] = "selected"
-                    attempt_diagnostic["reason"] = selection_reason
-                    if mp3party_parachute:
-                        destination = job_output / "парашут" / destination.name
-                    await send_status("matched", candidate=selected_candidate)
+                if is_parachute:
+                    destination = job_output / "парашут" / destination.name
+                await send_status("matched", candidate=selected_candidate)
+            else:
+                # A partially written file must never be treated as an accepted candidate.
+                working_path.unlink(missing_ok=True)
 
         providers = build_providers(normalized_services, bitrate)
         low_confidence_candidates: list[tuple[YtDlpAudioProvider, CandidateInfo]] = []
 
+        attempted_urls: set[str] = set()
         if not working_path.exists():
             for provider in providers:
                 if cancel_event and cancel_event.is_set():
@@ -582,6 +599,7 @@ async def download_track(
                     if is_candidate_eligible(song, candidate, min_confidence)
                 ]
                 for candidate in accepted[:3]:
+                    attempted_urls.add(candidate.url)
                     attempt_diagnostic = {
                         "source": provider.service.value,
                         "decision": "attempted",
@@ -607,11 +625,14 @@ async def download_track(
                     )
                     try:
                         await _wait_with_progress(task, send_status, progress, cancel_event)
-                        await asyncio.to_thread(
+                        validation = await asyncio.to_thread(
                             validate_audio,
                             working_path,
                             target_duration,
                             strict_duration=True,
+                        )
+                        await verify_recording(
+                            working_path, validation["duration"], attempt_diagnostic
                         )
                         selection_reason = (
                             f"Выбран {provider.name}: кандидат получил {candidate.score:.1f}%, "
@@ -640,7 +661,12 @@ async def download_track(
 
         if not working_path.exists() and use_parachute:
             low_confidence_candidates.sort(key=lambda item: item[1].score, reverse=True)
-            for provider, candidate in low_confidence_candidates[:4]:
+            remaining = [
+                (provider, candidate)
+                for provider, candidate in low_confidence_candidates
+                if candidate.url not in attempted_urls
+            ]
+            for provider, candidate in remaining[:4]:
                 if cancel_event and cancel_event.is_set():
                     raise DownloadCancelled("Задание отменено.")
                 is_parachute = True
@@ -674,12 +700,13 @@ async def download_track(
                 )
                 try:
                     await _wait_with_progress(task, send_status, progress, cancel_event)
-                    await asyncio.to_thread(
+                    validation = await asyncio.to_thread(
                         validate_audio,
                         working_path,
                         target_duration,
                         strict_duration=False,
                     )
+                    await verify_recording(working_path, validation["duration"], attempt_diagnostic)
                     selection_reason = (
                         f"Выбран {provider.name} через «парашют»: обычный путь не дал "
                         "готового файла, но этот вариант прошёл проверку названия и "
@@ -705,6 +732,13 @@ async def download_track(
                 for attempt in diagnostics["attempts"]
                 if attempt.get("decision") == "download_failed"
             ]
+            if any(
+                item.get("audio_match", {}).get("status") == "mismatch"
+                for item in diagnostics["attempts"]
+            ):
+                raise LookupError(
+                    "Ни одна запись не прошла проверку. Звук не совпал с фрагментом Spotify."
+                )
             if failed_attempts:
                 last_reason = str(failed_attempts[-1].get("reason") or "")
                 last_reason = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", last_reason)
@@ -730,6 +764,7 @@ async def download_track(
         )
         if cancel_event and cancel_event.is_set():
             raise DownloadCancelled("Задание отменено.")
+        validation["audio_match"] = audio_match
         destination.parent.mkdir(parents=True, exist_ok=True)
         if overwrite_mode != OverwriteMode.FORCE:
             destination = unique_path(destination)
@@ -864,6 +899,7 @@ async def download_by_url(
     websocket: WebSocket,
     *,
     output_dir: Path | None = None,
+    require_audio_match: bool = False,
     overwrite: OverwriteMode | str = OverwriteMode.FORCE,
     output_template: str = "{artists} - {title}",
     job_id: str = "",
@@ -881,6 +917,8 @@ async def download_by_url(
     temporary_dir.mkdir(parents=True, exist_ok=True)
     working_path = temporary_dir / f"{uuid.uuid4().hex}.mp3"
 
+    audio_match = {}
+
     async def send(status: str, progress: float = 0, error: str = "") -> None:
         await _send_json(
             websocket,
@@ -893,11 +931,16 @@ async def download_by_url(
                 "filename": _relative_filename(destination, job_output),
                 "is_parachute": False,
                 "source": "manual",
+                "audio_match": audio_match.get("status") if status == "done" else None,
             },
         )
 
     try:
         safe_url = await asyncio.to_thread(validate_public_download_url, url)
+        verifier = RecordingVerifier(song, required=require_audio_match)
+        if require_audio_match:
+            await send("verifying")
+            await verifier.prepare()
         await send("downloading", 0)
         host = safe_url.casefold()
         if "mp3party.net/music/" in host:
@@ -934,6 +977,11 @@ async def download_by_url(
             task = asyncio.create_task(provider.download(candidate, working_path, progress))
             await _wait_with_progress(task, send, progress, None)
 
+        await send("verifying")
+        info = await asyncio.to_thread(
+            validate_audio, working_path, song.duration_ms / 1000, strict_duration=False
+        )
+        audio_match = await verifier.verify(working_path, info["duration"], {})
         validation = await _tag_and_validate(
             working_path,
             song,
@@ -943,6 +991,7 @@ async def download_by_url(
             generate_lrc=generate_lrc,
             stage_callback=send,
         )
+        validation["audio_match"] = audio_match
         async with _path_lock(destination):
             if overwrite_mode != OverwriteMode.FORCE:
                 destination = unique_path(destination)

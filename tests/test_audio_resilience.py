@@ -107,3 +107,61 @@ def test_failed_search_is_not_cached_as_no_match(monkeypatch, tmp_path):
     assert len(calls) == 2
     asyncio.run(provider.candidates(song.model_copy(update={"explicit": True})))
     assert len(calls) == 3
+
+
+def test_empty_long_query_retries_and_bad_first_file_cannot_hide_second(tmp_path, monkeypatch):
+    title = "The Night That The Lights Went Out In NYC"
+    queries = []
+    output = tmp_path / "out.mp3"
+
+    class Page(Response):
+        async def text(self):
+            return self.data
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        def get(self, url, **options):
+            if "search?" not in url:
+                return Page("")
+            queries.append(url)
+            if len(queries) == 1:
+                return Page("")
+            return Page(
+                "".join(
+                    f'<div><a class="track__title" href="/music/{n}">The Ataris – The Night That The Lights Went</a>03:35</div>'
+                    for n in (1, 2)
+                )
+            )
+
+        def post(self, *args, **kwargs):
+            return Response(b"", status=404)
+
+    async def download(session, url, headers, num_chunks):
+        assert not output.exists()
+        return (b"a" if "1.mp3" in url else b"b") * 60_000
+
+    async def verify(candidate):
+        return output.read_bytes().startswith(b"b")
+
+    monkeypatch.setattr(mp3party.aiohttp, "ClientSession", Session)
+    monkeypatch.setattr(mp3party, "fast_download", download)
+    result = asyncio.run(
+        mp3party.fallback_download_mp3party(
+            artist="The Ataris",
+            title=title,
+            output_path=output,
+            target_duration=214,
+            bad_words=[],
+            accept_metadata=lambda _: True,
+            accept_audio=verify,
+        )
+    )
+    assert len(queries) == 2 and queries[1].endswith("the+night+that")
+    assert result.downloaded and result.selected["url"].endswith("/2")
+    assert result.candidates[0]["decision"] == "rejected"
+    assert output.read_bytes() == b"b" * 60_000
